@@ -30,10 +30,11 @@ unit() { if out=$(METTLE="$METTLE" TMPDIR="$S" sh "$here/tools/mcheck.sh" "$here
 # the bootstrap (mettle builds mbuild0, mbuild0 builds mbuild and mbuild-shell) runs beside the rest; checked at the end
 B="$S/bootstrap"
 mkdir -p "$B"
-cp -r "$here/src" "$here/third_party" "$here/lib" "$here/cmd" "$here/mbuild.mettle" "$B/"
+cp -r "$here/src" "$here/lib" "$here/cmd" "$here/tools" "$here/mbuild.mettle" "$here/mbuild.lock" "$B/"
+mkdir -p "$B/.mbuild" && cp -r "$here/.mbuild/deps" "$here/.mbuild/deps.stamp" "$B/.mbuild/"
 bmode=release; bflag=-r
 case " ${MBTEST_MODES:-debug release} " in *" release "*) ;; *) bmode=debug; bflag="" ;; esac
-( cd "$B" && sh "$here/tools/mcompile.sh" src/main.mettle -o mbuild0 && MBUILD_HOME="$S/home-bootstrap" ./mbuild0 build $bflag -t host; echo $? >"$S/boot.code" ) >"$S/boot.out" 2>&1 &
+( cd "$B" && unset MBUILD_REGISTRY && METTLE="$METTLE" sh tools/bootstrap.sh && MBUILD_HOME="$S/home-bootstrap" ./mbuild0 build $bflag -t host; echo $? >"$S/boot.code" ) >"$S/boot.out" 2>&1 &
 bootpid=$!
 echo "== unit tests"
 unit graph_test
@@ -44,7 +45,7 @@ flag=""
 [ $mode = release ] && flag="--release"
 echo "== mbuild ($mode)"
 sh "$here/tools/mcompile.sh" $flag "$here/src/main.mettle" -o "$S/mbuild-$mode" >"$S/build-$mode.log" 2>&1 || { cat "$S/build-$mode.log"; exit 1; }
-if grep -q "warning" "$S/build-$mode.log"; then bad "zero warnings ($mode)" "$(cat "$S/build-$mode.log")"; else ok "zero warnings ($mode)"; fi
+if [ "$(sh "$here/tools/warnings.sh" "$S/build-$mode.log")" != 0 ]; then bad "zero warnings ($mode)" "$(cat "$S/build-$mode.log")"; else ok "zero warnings ($mode)"; fi
 MB="$S/mbuild-$mode"
 W="$S/$mode"
 mkdir -p "$W"
@@ -1168,6 +1169,7 @@ check "without --emit-deps: the walk" sh -c 'grep -qF "inputs of dl (linux, debu
 unset DEPS_LIST
 
 echo "== bootstrap"
+unset MBUILD_REGISTRY
 wait $bootpid
 cp "$S/boot.out" "$S/last.out"; cp "$S/boot.code" "$S/last.code"
 cd "$B" || exit 1

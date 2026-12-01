@@ -5,10 +5,10 @@ import "../core/base";
 import "../model/project";
 import "services";
 import "../core/sys_linux" if linux;
-import "../../third_party/alph/sys/linux" if linux;
-import "../../third_party/alph/core/mailbox" if linux;
-import "../../third_party/alph/core/node" if linux;
-import "../../third_party/alph/net/port" if linux;
+import "alph/sys/linux" if linux;
+import "alph/core/mailbox" if linux;
+import "alph/core/node" if linux;
+import "alph/net/port" if linux;
 
 const SVL_TAG_SIGINT: int64 = 200;    // ALPH_TAG_USER + 100
 const SVL_TAG_DEADLINE: int64 = 201;  // a port was not open in time

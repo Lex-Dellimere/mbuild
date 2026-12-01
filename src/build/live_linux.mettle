@@ -5,7 +5,7 @@ import "../core/base";
 import "live";
 import "../core/fs";
 import "../core/sys_linux" if linux;
-import "../../third_party/alph/core/node" if linux;
+import "alph/core/node" if linux;
 
 const LVL_TAG_TICK: int64 = 210;
 const LVL_TAG_SIGINT: int64 = 211;

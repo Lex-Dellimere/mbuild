@@ -34,7 +34,7 @@ echo "== building the driver"
 for mode in ${MBTEST_MODES:-debug release}; do
   flag=""; [ $mode = release ] && flag="--release"
   sh "$here/tools/mcompile.sh" $flag "$here/tests/unit/registry_test.mettle" -o "$S/drv-$mode" >"$S/build-$mode.log" 2>&1 || { cat "$S/build-$mode.log"; exit 1; }
-  if grep -q 'warning' "$S/build-$mode.log"; then bad "driver builds without warnings ($mode)" "$(cat "$S/build-$mode.log")"; fi
+  if [ "$(sh "$here/tools/warnings.sh" "$S/build-$mode.log")" != 0 ]; then bad "driver builds without warnings ($mode)" "$(cat "$S/build-$mode.log")"; fi
   sh "$here/tools/mcompile.sh" $flag "$here/src/main.mettle" -o "$S/mbuild-$mode" >"$S/build-mbuild-$mode.log" 2>&1 || { cat "$S/build-mbuild-$mode.log"; exit 1; }
 done
 

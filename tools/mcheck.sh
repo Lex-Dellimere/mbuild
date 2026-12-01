@@ -29,7 +29,7 @@ build() {
     sed 's/^/    /' "$o.log" | head -60
     return 1
   fi
-  n=$(grep -c '^warning' "$o.log")
+  n=$(sh "$here/tools/warnings.sh" "$o.log")
   if [ "$n" != 0 ]; then
     echo "[$label] $n warnings"
     sed 's/^/    /' "$o.log" | head -60

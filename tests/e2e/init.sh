@@ -53,7 +53,7 @@ for v in ${MBTEST_MODES:-debug release}; do
   flag=""
   [ "$v" = release ] && flag="--release"
   if sh "$here/tools/mcompile.sh" $flag "$here/tests/unit/init_test.mettle" -o "$DRV/init_driver.$v" > "$DRV/$v.log" 2>&1; then
-    if grep -q "warning" "$DRV/$v.log"; then bad "driver ($v) compiles without warnings" "$(cat "$DRV/$v.log")"; else ok "driver ($v) compiles without warnings"; fi
+    if [ "$(sh "$here/tools/warnings.sh" "$DRV/$v.log")" != 0 ]; then bad "driver ($v) compiles without warnings" "$(cat "$DRV/$v.log")"; else ok "driver ($v) compiles without warnings"; fi
   else
     bad "driver ($v) compiles" "$(cat "$DRV/$v.log")"
     exit 1

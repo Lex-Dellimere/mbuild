@@ -7,9 +7,9 @@
 import "std/io";
 import "std/mem";
 import "base";
-import "../../third_party/alph/core/mailbox" if linux;
-import "../../third_party/alph/core/node" if linux;
-import "../../third_party/alph/work/limiter" if linux;
+import "alph/core/mailbox" if linux;
+import "alph/core/node" if linux;
+import "alph/work/limiter" if linux;
 
 extern fn lx_popen(cmd: cstring, mode: cstring) -> cstring = "popen";
 extern fn lx_pclose(fp: cstring) -> int32 = "pclose";
