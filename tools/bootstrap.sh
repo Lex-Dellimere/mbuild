@@ -1,5 +1,5 @@
 #!/bin/sh
-# bootstrap.sh: fetch the packages mbuild.lock pins into .mbuild/deps, then build a throwaway mbuild0 with plain mettle
+# fetch the packages mbuild.lock pins into .mbuild/deps, then build a throwaway mbuild0 with plain mettle
 
 set -eu
 cd "$(dirname "$0")/.."
