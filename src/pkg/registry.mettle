@@ -1496,6 +1496,15 @@ fn rgx_tar() -> Tool {
   return rgx_host_tool("tar", "MBUILD_TAR");
 }
 
+// GNU tar stores each file's time and owner; fixed ones give one sha256 for the same files.
+fn rgx_gnu_tar(tar: Tool) -> bool {
+  var c: Cmd* = cmd_new(tar);
+  cmd_arg(c, "--version");
+  var r: Captured = proc_capture(c);
+  rgx_cmd_free(c);
+  return r.code == 0 && s_contains(r.out, "GNU tar");
+}
+
 fn rgx_tar_list(tar: Tool, archive: string, flags: string) -> Captured {
   var c: Cmd* = cmd_new(tar);
   cmd_arg(c, flags);
@@ -1769,6 +1778,12 @@ export fn reg_publish(r: RegPublish*) -> string {
     return "cannot write " + list;
   }
   var c: Cmd* = cmd_new(tar);
+  if (rgx_gnu_tar(tar)) {
+    cmd_arg(c, "--mtime=@0");
+    cmd_arg(c, "--owner=0");
+    cmd_arg(c, "--group=0");
+    cmd_arg(c, "--numeric-owner");
+  }
   cmd_arg(c, "-czf");
   cmd_path(c, archive);
   cmd_arg(c, "-C");
