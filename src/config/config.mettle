@@ -88,6 +88,7 @@ export fn cfg_build_driver(p: Project*, d: CfgDriver*) -> string {
   ctx->cwd = p->root;
   sl_extend(ctx->includes, d->includes);
   var g: Graph* = graph_build(ctx, src);
+  defer free(g);
   var h: Hasher = h_new();
   h_str(&h, "mbuild-config-1");
   h_str(&h, cfx_self_id());

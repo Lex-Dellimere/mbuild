@@ -2539,6 +2539,7 @@ fn bx_compile_units(s: BxSess*, us: BxUnits*, built: StrList*) -> int32 {
     var j: BxJob* = bx_plan(s, u, ctxs[at], nls[at]);
     u->job = j;
     if (j->state == 2) {
+      free(jobs);
       return 1;
     }
     if (j->state == 0) {
@@ -2706,6 +2707,7 @@ fn bx_build_all(s: BxSess*, bs: BinSet*) -> int32 {
 
 export fn build_cmd_build(p: Project*) -> int32 {
   var lib: BinSet* = bx_lib_set(p);
+  defer free(lib);
   if (lib->n > 0) {
     if (!g_quiet) {
       say("library: nothing to link (package `" + p->man->name + "` has no bins); checking it");
@@ -2821,6 +2823,7 @@ export fn build_cmd_run(p: Project*) -> int32 {
     }
     free(names);
     free(progs);
+    free(all);
   }
   var s: BxSess* = bx_sess(p, bx_run_targets(p));
   g_bx_sess = s;
@@ -3077,6 +3080,8 @@ fn bx_mflash(p: Project*) -> Tool {
       t.path = g_bx_mflash;
       return t;
     }
+    free(all);
+    free(q);
     i = i + 1;
   }
   t = sys_find_tool("mflash");
@@ -4380,6 +4385,7 @@ fn bt_spec(pl: BtPlan*, spec: string) {
   var fcells: StrList* = sl_new();
   defer free(fcells);
   var bins: BinSet* = build_bins(p);
+  defer free(bins);
   i = 0;
   while (i < mine->len) {
     var fc: BtCell* = pl->cells[s_to_int(sl_get(mine, i))];
@@ -6036,6 +6042,7 @@ fn bt_no_names(p: Project*) -> bool {
 
 export fn build_cmd_check(p: Project*) -> int32 {
   var lib: BinSet* = bx_lib_set(p);
+  defer free(lib);
   if (lib->n > 0) {
     return bx_check_set(p, bx_select_from(p, lib, bx_positional(p->opts->rest)));
   }
@@ -6285,6 +6292,7 @@ export fn build_cmd_init(opts: Options*) -> int32 {
     r->force = opts->force;
     return ini_run(p, r);
   }
+  free(ini_opts);
   if (have) {
     fail_hint("mbuild.mettle already exists in " + dir, "this is already a project; edit mbuild.mettle instead");
   }
@@ -6911,8 +6919,10 @@ fn bx_verify(p: Project*, with_test: bool) -> BxVerify* {
   if (bs->n > 0) {
     lib = true;
   } else {
+    free(bs);
     bs = build_bins(p);
   }
+  defer free(bs);
   if (bs->n == 0) {
     verbose("nothing to verify: this project has no bins and no library files");
     return v;
@@ -7178,6 +7188,8 @@ export fn build_cmd_get(p: Project*) -> int32 {
   g_bx_snap = snap;
   var rc: int32 = deps_cmd_get(p);
   if (rc != 0 || no_verify || !bx_snap_changed(snap)) {
+    free(names);
+    free(before);
     return rc;
   }
   bx_reload(p);
@@ -7185,6 +7197,8 @@ export fn build_cmd_get(p: Project*) -> int32 {
   if (v->ok) {
     bx_say_verified();
     bx_free_verify(v);
+    free(names);
+    free(before);
     return 0;
   }
   var after: StrList* = bx_lock_map(p);
@@ -7413,6 +7427,9 @@ export fn build_cmd_update(p: Project*) -> int32 {
         i = i + 1;
       }
       bx_free_verify(v);
+      free(chosen);
+      free(held_v);
+      free(held_e);
       return 1;
     }
     if (!v->ok) {
@@ -7664,6 +7681,7 @@ export fn build_cmd_profiles(p: Project*) -> int32 {
   var targets: StrList* = build_targets(p);
   var target: string = sl_get(targets, 0);
   var bs: BinSet* = build_bins(p);
+  defer free(bs);
   var lefts: StrList* = sl_new();
   var rights: StrList* = sl_new();
   var w: int64 = 0;
@@ -8546,14 +8564,17 @@ fn bx_complete_kind(p: Project*, kind: string, out: StrList*) {
   var m: Manifest* = p->man;
   var j: int64 = 0;
   if (s_eq(kind, "bins") || s_eq(kind, "tests")) {
-    var bs: BinSet* = build_bins(p);
+    var bs: BinSet* = (BinSet*)0;
     if (s_eq(kind, "tests")) {
       bs = bx_test_bins(p);
+    } else {
+      bs = build_bins(p);
     }
     while (j < bs->n) {
       sl_push(out, bs->items[j].name);
       j = j + 1;
     }
+    free(bs);
   } else if (s_eq(kind, "deps")) {
     while (j < m->ndeps) {
       sl_push(out, m->deps[j].key);
@@ -9112,6 +9133,7 @@ fn bx_doc(p: Project*, check: bool) -> int32 {
     return 0;
   }
   var mds: StrList* = bx_doc_md_files(p, out);
+  defer free(mds);
   i = 0;
   while (i < mds->len) {
     var mrd: FsRead = fs_read(p->root + "/" + sl_get(mds, i));
@@ -9224,6 +9246,7 @@ export fn build_cmd_publish(p: Project*) -> int32 {
     fail_hint(dir + " is not a registry (no registry.toml)", "make one with `mbuild registry init " + bx_show(dir) + "`");
   }
   var vers: StrList* = bx_index_versions(dir, name);
+  defer free(vers);
   if (sl_has(vers, version)) {
     fail(name + " " + version + " is already in " + bx_show(dir) + "; publish a new version");
   }
@@ -9275,8 +9298,10 @@ export fn build_cmd_publish(p: Project*) -> int32 {
       error_msg(name + " " + version + " does not build:");
       bx_print_errors(v);
       bx_help("fix it, or publish anyway with --no-verify");
+      bx_free_verify(v);
       return 1;
     }
+    bx_free_verify(v);
   }
   var files: StrList* = bx_pub_files(p);
   var manifest: string = bx_pub_manifest(p, pins);

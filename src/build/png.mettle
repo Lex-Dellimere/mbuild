@@ -75,6 +75,7 @@ export fn png_decode(data: uint8*, n: int64) -> PngImage {
   var key_g: int64 = 0;
   var key_b: int64 = 0;
   var idat: Buf* = buf_new();
+  defer buf_free(idat);
   var at: int64 = 8;
   while (at + 8 <= n) {
     var len: int64 = png_be32(data, at);
@@ -140,7 +141,6 @@ export fn png_decode(data: uint8*, n: int64) -> PngImage {
     return png_err("has colour type " + s_int(ctype));
   }
   var z: InfOut = inf_zlib(idat->data, idat->len);
-  free(idat);
   if (!z.ok) {
     return png_err("has bad image data (" + z.err + ")");
   }

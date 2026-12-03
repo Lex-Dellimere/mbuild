@@ -1391,6 +1391,15 @@ export fn cmp_cmd_components(p: Project*, ds: DepState*) -> int32 {
     }
     if (slen(berr) > 0) {
       error_msg(berr);
+      while (bi >= 0) {
+        free(bpicks[bi]);
+        bi = bi - 1;
+      }
+      free(bpicks);
+      cmx_free(bins);
+      free(picks);
+      free(cs->items);
+      free(cs);
       return 1;
     }
     bi = bi + 1;
@@ -1546,6 +1555,7 @@ export fn cmp_check(p: Project*, ds: DepState*) -> int32 {
   }
   var errors: int64 = 0;
   var prep: CmpOut* = cmx_prepare(p, cs, packages, &b, include_dir);
+  defer free(prep);
   if (!prep->ok) {
     error_msg(prep->err);
     errors = errors + 1;
@@ -1758,6 +1768,13 @@ fn cmx_set_local(p: Project*, name: string, iname: string) {
 
 // writes or removes mb_use(NAME, ...) in mbuild.local.mettle, then
 // regenerates every existing gen dir. takes NAME IMPL, NAME=IMPL or NAME
+fn cmx_use_end(dirs: StrList*, known: CmxComps*, rc: int32) -> int32 {
+  cmx_free(dirs);
+  free(known->items);
+  free(known);
+  return rc;
+}
+
 export fn cmp_cmd_use(p: Project*) -> int32 {
   if (p->opts == (Options*)0 || p->opts->rest->len == 0 || p->opts->rest->len > 2) {
     error_msg("usage: mbuild use NAME IMPL (or mbuild use NAME to drop the local choice)");
@@ -1787,13 +1804,13 @@ export fn cmp_cmd_use(p: Project*) -> int32 {
       msg = msg + " (did you mean '" + sug + "'?)";
     }
     error_msg(msg);
-    return 1;
+    return cmx_use_end(dirs, known, 1);
   }
   if (slen(iname) > 0) {
     var problem: string = cmx_impl_problem(known->items[k], iname);
     if (slen(problem) > 0) {
       error_msg(problem);
-      return 1;
+      return cmx_use_end(dirs, known, 1);
     }
   }
   var file: string = p->root + "/mbuild.local.mettle";
@@ -1809,12 +1826,12 @@ export fn cmp_cmd_use(p: Project*) -> int32 {
   }
   if (!e.ok) {
     error_msg("could not edit " + cmx_show(p, file) + ": " + e.why);
-    return 1;
+    return cmx_use_end(dirs, known, 1);
   }
   if (!s_eq(e.text, text)) {
     if (!fs_write(file, e.text)) {
       error_msg("could not write " + file);
-      return 1;
+      return cmx_use_end(dirs, known, 1);
     }
     if (slen(iname) > 0) {
       status("Updating", "mbuild.local.mettle: " + mbf_call_at(e.text, e.line));
@@ -1835,6 +1852,7 @@ export fn cmp_cmd_use(p: Project*) -> int32 {
       error_msg(o->err);
       rc = 1;
     }
+    free(o);
     free(cs->items);
     free(cs);
     i = i + 1;
@@ -1850,8 +1868,5 @@ export fn cmp_cmd_use(p: Project*) -> int32 {
     status("Using", name + " = " + picks[k].iname + " (" + picks[k].origin + ")");
   }
   free(picks);
-  free(known->items);
-  free(known);
-  cmx_free(dirs);
-  return rc;
+  return cmx_use_end(dirs, known, rc);
 }

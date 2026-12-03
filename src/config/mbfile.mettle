@@ -770,6 +770,7 @@ fn mfx_match_dep(sc: MfxScan*, name: string) -> MfxMatch {
 
 export fn mbf_set_dep(text: string, name: string, version: string) -> MbfEdit {
   var sc: MfxScan* = mfx_scan(text);
+  defer free(sc);
   var proj: int64 = mfx_find_fn(sc, "project");
   if (proj < 0 || sc->fns[proj].body_open < 0) {
     return mfx_edit(false, text, 0, "no fn project()");
@@ -947,6 +948,8 @@ export fn mbf_move_deps(text: string) -> MbfEdit {
     n = n + 1;
   }
   if (n == 0) {
+    buf_free(kept);
+    buf_free(moved);
     return mfx_edit(true, text, 0, "0");
   }
   buf_add(kept, s_from(text, pos));
@@ -967,6 +970,7 @@ export fn mbf_move_deps(text: string) -> MbfEdit {
 
 export fn mbf_remove_dep(text: string, name: string) -> MbfEdit {
   var sc: MfxScan* = mfx_scan(text);
+  defer free(sc);
   var m: MfxMatch = mfx_match_dep(sc, name);
   if (slen(m.why) > 0) {
     return mfx_edit(false, text, m.bad_line, m.why);
@@ -1057,6 +1061,7 @@ fn mfx_decl_fn(sc: MfxScan*) -> int64 {
 // any); 0 when there is none. calls made from other functions are not followed.
 export fn mbf_locate(text: string, call: string, first_arg: string, section: string) -> int64 {
   var sc: MfxScan* = mfx_scan(text);
+  defer free(sc);
   var proj: int64 = mfx_decl_fn(sc);
   var dfn: int64 = mfx_find_fn(sc, "deps");
   var cur: MfxCursor;
@@ -1351,6 +1356,7 @@ export fn mbf_set_call(text: string, call: string, first_arg: string, args: StrL
     t = mbf_local_text();
   }
   var sc: MfxScan* = mfx_scan(t);
+  defer free(sc);
   var owner: int64 = mfx_decl_fn(sc);
   if (owner < 0 || sc->fns[owner].body_open < 0) {
     return mfx_edit(false, t, 0, "no fn local()");

@@ -94,6 +94,7 @@ fn agx_block(p: Project*, ds: DepState*) -> string {
     buf_line(b, "# " + agx_label(m) + ": " + agx_rel(p->root, f));
   }
   if (!any) {
+    buf_free(b);
     return s_empty();
   }
   buf_line(b, agx_end);

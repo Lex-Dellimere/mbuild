@@ -419,10 +419,12 @@ fn tml_array(p: TmlP*) -> TomlValue* {
     }
     var item: TomlValue* = tml_scalar(p);
     if (tml_failed(p)) {
+      free(item);
       return v;
     }
     sl_push(v->items, item->text);
     sl_push(v->item_kinds, tml_kind_code(item->kind));
+    free(item);
     tml_skip_all(p);
     c = tml_c(p);
     if (c == 44) {
@@ -502,10 +504,12 @@ fn tml_inline(p: TmlP*) -> TomlValue* {
       item = tml_scalar(p);
     }
     if (tml_failed(p)) {
+      free(item);
       return v;
     }
     if (sl_has(v->fields, name)) {
       tml_err(p, "duplicate key '" + name + "' in inline table");
+      free(item);
       return v;
     }
     tml_add_field_val(v, item);

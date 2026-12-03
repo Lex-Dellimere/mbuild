@@ -444,6 +444,11 @@ export fn buf_take(b: Buf*) -> string {
   return s;
 }
 
+export fn buf_free(b: Buf*) {
+  free(b->data);
+  free(b);
+}
+
 // string lists
 
 export struct StrList {

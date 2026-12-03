@@ -1010,6 +1010,7 @@ fn rgj_value(q: RgjP*) -> RgjVal* {
     var sv: RgjVal* = rgj_new(3);
     sv->text = rgj_string(q);
     if (slen(q->err) > 0) {
+      free(sv);
       return (RgjVal*)0;
     }
     return sv;

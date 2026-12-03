@@ -1764,6 +1764,17 @@ struct NatFinds {
   hits: StrList**;
 }
 
+// the names list stays with the caller
+fn natx_finds_free(f: NatFinds*) {
+  var i: int64 = 0;
+  while (i < f->names->len) {
+    natx_free_list(f->hits[i]);
+    i = i + 1;
+  }
+  free(f->hits);
+  free(f);
+}
+
 fn natx_find_everywhere(c: NatCtx*, names: StrList*) -> NatFinds* {
   var r: NatFinds* = new NatFinds;
   r->names = names;
@@ -2416,6 +2427,7 @@ export fn nat_explain_failure(p: Project*, ds: DepState*, t: TargetCtx*, output:
   natx_free_list(more);
   natx_free_list(syms);
   var finds: NatFinds* = natx_find_everywhere(c, all);
+  defer natx_finds_free(finds);
   err_line("");
   var what: string = "symbol";
   if (nfirst > 1) {
@@ -2521,6 +2533,7 @@ export fn nat_doctor(p: Project*, ds: DepState*, t: TargetCtx*) -> int32 {
     return 0;
   }
   var finds: NatFinds* = natx_find_everywhere(c, unresolved);
+  defer natx_finds_free(finds);
   var verb: string = " resolve";
   if (unresolved->len == 1) {
     verb = " resolves";

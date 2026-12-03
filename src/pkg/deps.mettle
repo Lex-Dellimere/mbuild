@@ -2533,7 +2533,6 @@ fn dx_vendor_state(cx: DxCx*) -> DepState* {
   var lines: StrList* = s_lines(r.data);
   var fresh: bool = lines->len > 0 && s_eq(s_trim(sl_get(lines, 0)), "# lock " + hash_string(cx->lock->text)) && s_eq(cx->lock->reqs, cx->reqs_hash);
   if (!fresh) {
-    free(lines);
     dx_fail_hint("vendor/ is out of date with mbuild.lock", "run mbuild vendor (or delete vendor/)");
   }
   var a: DxLockArgs* = dx_args_new(cx->lock->reqs);
@@ -2644,6 +2643,11 @@ fn dx_ensure(p: Project*, unpin: StrList*, slow: bool) -> DepState* {
     dmo_push(picked, m);
   }
   if (g_dx_raise_all && dx_find_raises(cx)) {
+    free(picked->items);
+    free(picked);
+    free(mans->items);
+    free(mans);
+    free(a);
     return (DepState*)0;
   }
   var text: string = dx_lock_render(a);
@@ -2845,7 +2849,9 @@ export fn deps_cmd_get(p: Project*) -> int32 {
   defer free(cx);
   dx_collect_paths(cx);
   var names: StrList* = sl_new();
+  defer free(names);
   var labels: StrList* = sl_new();
+  defer free(labels);
   var i: int64 = 0;
   while (i < args->len) {
     var arg: string = s_trim(sl_get(args, i));
@@ -2919,8 +2925,6 @@ export fn deps_cmd_get(p: Project*) -> int32 {
   dx_ensure(p, names, false);
   dx_disarm();
   dx_vendor_note(p);
-  free(names);
-  free(labels);
   return 0;
 }
 
@@ -3008,6 +3012,7 @@ export fn deps_cmd_tidy(p: Project*, used_modules: StrList*) -> int32 {
   g_dx_no_vendor = true;
   dx_arm(p);
   var adopted: StrList* = dx_adopt(p, true);
+  defer free(adopted);
   var drop: StrList* = sl_new();
   var i: int64 = 0;
   while (i < p->man->ndeps) {
@@ -3764,6 +3769,8 @@ export fn deps_cmd_vendor(p: Project*) -> int32 {
     }
     if (!dx_copy_tree(dm->dir, vdir + "/" + dm->module) || dm->man == (Manifest*)0 || !fs_write(vdir + "/" + dm->module + ".toml", dx_toml_text(dm->man->doc))) {
       error_msg("cannot copy " + dm->module + " into " + vdir);
+      buf_free(b);
+      free(lock);
       return 1;
     }
     buf_line(b, dm->module + " " + dm->version + " " + dm->checksum);

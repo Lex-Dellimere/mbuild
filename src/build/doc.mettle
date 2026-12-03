@@ -915,6 +915,7 @@ export fn doc_file(o: DocOut*, cfg: DocCfg*, rel: string, text: string, force: b
     first = scan_export(l, 0)->line;
   }
   var mod: StrList* = dc_module_doc(lines, first);
+  defer free(mod);
   if (dc_internal_module(mod)) {
     return;
   }
@@ -925,9 +926,11 @@ export fn doc_file(o: DocOut*, cfg: DocCfg*, rel: string, text: string, force: b
     var it: ExportItem* = scan_export(l, i);
     blocks[i] = (DcBlock*)0;
     if (dc_keep_name(cfg, it->name)) {
-      var params: StrList* = sl_new();
+      var params: StrList* = (StrList*)0;
       if (dc_is_fn(it)) {
         params = dc_params(it->sig);
+      } else {
+        params = sl_new();
       }
       var before: int64 = o->snips->len;
       var b: DcBlock* = dc_block(o, rel, lines, it->line, params);
@@ -942,6 +945,7 @@ export fn doc_file(o: DocOut*, cfg: DocCfg*, rel: string, text: string, force: b
         kept = kept + 1;
         dc_check(o, cfg, rel, it, b, params);
       }
+      free(params);
     }
     i = i + 1;
   }

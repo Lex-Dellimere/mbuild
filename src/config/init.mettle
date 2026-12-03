@@ -152,12 +152,14 @@ fn inx_fill(text: string, vars: StrList*, label: string, lines: bool, ok: bool*)
     }
     if (j == i + 2 || j + 1 >= n || s_byte(text, j) != 64 || s_byte(text, j + 1) != 64) {
       *ok = inx_err(at + ": stray @@", "write @@@@ for a literal @@");
+      buf_free(b);
       return s_empty();
     }
     var name: string = s_sub(text, i + 2, j);
     var k: int64 = inx_lookup(vars, name);
     if (k < 0) {
       *ok = inx_err(at + ": unknown variable @@" + name + "@@", "known: " + sl_join(inx_var_names(vars), ", "));
+      buf_free(b);
       return s_empty();
     }
     var kv: string = sl_get(vars, k);
@@ -446,6 +448,7 @@ fn inx_check_graph(p: Project*, src: InxSrc*) -> bool {
   sl_push(c->includes, src->driver_dir + "/api");
   c->cwd = src->driver_dir;
   var g: Graph* = graph_build(c, driver);
+  defer free(g);
   var api_real: string = s_replace_byte(sys_realpath(api), 92, 47);
   var api_dir: string = p_dir(api_real);
   var pkg_real: string = s_replace_byte(sys_realpath(src->dir), 92, 47);
@@ -1463,13 +1466,16 @@ export fn ini_scaffold_package(dir: string, name: string, agent_rules: bool, dry
   buf_line(i, "  mi_template(\"templates/main.mettle.tmpl\", \"src/main.mettle\");");
   buf_line(i, "  mi_next(\"mbuild run\");");
   buf_line(i, "}");
-  if (agent_rules && !inx_scaffold_file(dir, "AGENT.rules", buf_take(a), dry)) {
+  var agent_text: string = buf_take(a);
+  var init_text: string = buf_take(i);
+  var main_text: string = buf_take(t);
+  if (agent_rules && !inx_scaffold_file(dir, "AGENT.rules", agent_text, dry)) {
     return 1;
   }
-  if (!inx_scaffold_file(dir, "init.rules", buf_take(i), dry)) {
+  if (!inx_scaffold_file(dir, "init.rules", init_text, dry)) {
     return 1;
   }
-  if (!inx_scaffold_file(dir, "templates/main.mettle.tmpl", buf_take(t), dry)) {
+  if (!inx_scaffold_file(dir, "templates/main.mettle.tmpl", main_text, dry)) {
     return 1;
   }
   return 0;
