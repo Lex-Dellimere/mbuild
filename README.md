@@ -23,19 +23,19 @@ mbuild run
 
 ## install
 
-mbuild needs a mettle compiler built from the mettle source (the v0.17.0 release and older can't build current projects). build it (`make` in a clone of [Mettle](https://github.com/The-Mettle-Project/Mettle)), then point `METTLE` at its `bin/mettle` for the bootstrap.
+mbuild needs mettle v0.18.0 or later, the release or a build of the source (both from [Mettle](https://github.com/The-Mettle-Project/Mettle)). v0.17.0 and older can't build current projects.
 
 get mbuild with `git clone https://github.com/Lex-Dellimere/mbuild.git`. it builds itself: with no mbuild around yet, `tools/bootstrap.sh` fetches the packages `mbuild.lock` pins (curl, tar) and makes a throwaway mbuild with plain mettle, and that builds and installs the real thing:
 
 ```bash
 cd mbuild
 sh tools/bootstrap.sh                 # METTLE=path/to/mettle if it isn't on PATH
-./mbuild0 install --from ../Mettle    # build/linux/release/mbuild into ~/.local/bin, then mbuild setup
+./mbuild0 install                     # build/linux/release/mbuild into ~/.local/bin, then mbuild setup
 ```
 
-or `./mbuild0 build -r -t host` and then `./build/linux/release/mbuild install --from ../Mettle`. on windows, run the script from git bash with `METTLE=mettle.exe`.
+or `./mbuild0 build -r -t host` and then `./build/linux/release/mbuild install`. on windows, run the script from git bash with `METTLE=mettle.exe`.
 
-`install` copies the release into `~/.local/bin` (`--to DIR` for elsewhere) and runs `mbuild setup`: it creates `~/.mbuild` (`%LOCALAPPDATA%\mbuild` on windows; `--home DIR` for elsewhere), installs the compiler (`--from DIR` builds your checkout; without it, the latest release), checks curl, tar, gcc and wine, and prints the line to add to your shell rc if mbuild isn't on PATH. see [docs/platforms.md](docs/platforms.md#toolchains).
+`install` copies the release into `~/.local/bin` (`--to DIR` for elsewhere) and runs `mbuild setup`: it creates `~/.mbuild` (`%LOCALAPPDATA%\mbuild` on windows; `--home DIR` for elsewhere), installs the compiler (`--from DIR` builds your checkout; without it, the latest release), checks curl, tar, gcc, make, git and wine, and prints the line to add to your shell rc if mbuild isn't on PATH. see [docs/platforms.md](docs/platforms.md#toolchains).
 
 ### shell completion
 
