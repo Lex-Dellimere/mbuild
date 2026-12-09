@@ -104,7 +104,7 @@ export struct Tui {
 fn tui_view(p: uint8*, n: int64) -> string {
   var s: string;
   s.chars = p;
-  s.length = (uint64)n;
+  s.length = (int64)n;
   return s;
 }
 

@@ -29,7 +29,7 @@ var g_mblive_line: uint8* = 0;   // the last event's line
 fn mblive_view(p: uint8*, n: int64) -> string {
   var s: string;
   s.chars = p;
-  s.length = (uint64)n;
+  s.length = (int64)n;
   return s;
 }
 

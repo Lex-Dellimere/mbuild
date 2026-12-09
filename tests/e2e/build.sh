@@ -879,7 +879,7 @@ check "mettle -- --version" has "mettle v"
 mb explain E0003
 check "explain E0003" sh -c 'grep -qF "E0003" "$0/last.out" && [ "$(cat "$0/last.code")" = 0 ]' "$S"
 mb version
-check "version" has "mbuild 0.2.0"
+check "version" has "mbuild 0.2.1"
 mb doctor -t linux
 check "doctor" sh -c 'grep -qF "host" "$0/last.out" && grep -qF "cc windows" "$0/last.out" && grep -qF "pkg-config" "$0/last.out" && grep -qF "curl" "$0/last.out"' "$S"
 proj "$W/tools" </dev/null
@@ -1175,7 +1175,7 @@ cp "$S/boot.out" "$S/last.out"; cp "$S/boot.code" "$S/last.code"
 cd "$B" || exit 1
 check "mettle builds mbuild0, mbuild0 builds mbuild" code_is 0
 ./build/linux/$bmode/mbuild version >"$S/last.out" 2>&1
-check "the $bmode mbuild runs" has "mbuild 0.2.0"
+check "the $bmode mbuild runs" has "mbuild 0.2.1"
 ./build/linux/$bmode/mbuild build $bflag -t host >"$S/last.out" 2>&1
 check "and sees itself Fresh" sh -c 'grep -qF "Fresh mbuild (linux, '$bmode')" "$0/last.out" && grep -qF "Fresh mbuild-shell (linux, '$bmode')" "$0/last.out"' "$S"
 ./build/linux/$bmode/mbuild help >"$S/last.out" 2>&1

@@ -1084,9 +1084,10 @@ fn mnx_settings_new() -> Settings* {
 }
 
 fn mnx_set_origin(st: Settings*, key: string, origin: string) {
+  var pre: string = key + "=";
   var i: int64 = 0;
   while (i < st->origins->len) {
-    if (s_starts(sl_get(st->origins, i), key + "=")) {
+    if (s_starts(sl_get(st->origins, i), pre)) {
       sl_remove_at(st->origins, i);
     } else {
       i = i + 1;

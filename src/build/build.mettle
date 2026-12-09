@@ -41,7 +41,7 @@ import "testrun_windows" if windows;
 import "../core/sys_linux" if linux;
 import "../core/sys_windows" if windows;
 
-export var build_version_text: string = "0.2.0";
+export var build_version_text: string = "0.2.1";
 
 var g_bx_warned: bool = false;
 // mbuild test --coverage: builds count blocks into .mbuild/coverage/

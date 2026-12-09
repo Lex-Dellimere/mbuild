@@ -40,10 +40,11 @@ export fn sr_newest(ix: RegIndex*) -> RegVersion* {
 
 // a [package] key (description, license, repository, authors) of m, "" when absent.
 export fn sr_meta(m: Manifest*, key: string) -> string {
+  var pre: string = key + "=";
   var i: int64 = 0;
   while (i < m->meta->len) {
     var kv: string = sl_get(m->meta, i);
-    if (s_starts(kv, key + "=")) {
+    if (s_starts(kv, pre)) {
       return s_from(kv, slen(key) + 1);
     }
     i = i + 1;

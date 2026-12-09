@@ -250,7 +250,7 @@ project and its dependencies, per target:
 
 ```text
 $ mbuild doctor
-mbuild 0.2.0
+mbuild 0.2.1
   host      linux
   project   vm (.)
   home      /home/you/.mbuild

@@ -190,7 +190,7 @@ fn mii_rec3(kind: string, a: string, b: string, c: string) {
 fn mii_str(c: cstring) -> string {
   var s: string;
   s.chars = (uint8*)c;
-  s.length = (uint64)mii_strlen(c);
+  s.length = (int64)mii_strlen(c);
   return s;
 }
 
@@ -213,7 +213,7 @@ fn mii_sub(s: string, a: int64, b: int64) -> string {
   mii_view_src = s;
   var r: string;
   r.chars = &s.chars[a];
-  r.length = (uint64)(b - a);
+  r.length = (int64)(b - a);
   return r;
 }
 

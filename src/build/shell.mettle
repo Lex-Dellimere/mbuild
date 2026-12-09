@@ -654,9 +654,12 @@ fn shx_define(ss: ShxSess*, line: string) {
     return;
   }
   if (ss->local) {
+    var call: string = "fn " + name + "(";
+    var generic: string = "fn " + name + "<";
     var di: int64 = 0;
     while (di < ss->defs->len) {
-      if (s_starts(sl_get(ss->defs, di), "fn " + name + "(") || s_starts(sl_get(ss->defs, di), "fn " + name + "<")) {
+      var def: string = sl_get(ss->defs, di);
+      if (s_starts(def, call) || s_starts(def, generic)) {
         sl_remove_at(ss->defs, di);
       } else {
         di = di + 1;

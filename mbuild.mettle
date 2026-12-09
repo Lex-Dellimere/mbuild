@@ -1,7 +1,7 @@
 import "mbuild/api";
 
 fn project() {
-  mb_package("mbuild", "0.2.0");
+  mb_package("mbuild", "0.2.1");
   mb_targets("linux, windows");
   mb_bin("mbuild", "src/main.mettle");
   mb_bin("mbuild-shell", "cmd/mbuild-shell/main.mettle");
