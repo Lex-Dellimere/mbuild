@@ -3067,6 +3067,27 @@ export fn man_import_dir(m: Manifest*, dir: string) -> string {
   return dir + "/" + m->import_root;
 }
 
+// the -I directories in m's [build] flags, absolute; dir is the package directory.
+export fn man_include_dirs(m: Manifest*, dir: string) -> StrList* {
+  var out: StrList* = sl_new();
+  if (m == (Manifest*)0 || m->flags == (StrList*)0) {
+    return out;
+  }
+  var i: int64 = 0;
+  while (i + 1 < m->flags->len) {
+    if (s_eq(sl_get(m->flags, i), "-I")) {
+      var d: string = sl_get(m->flags, i + 1);
+      if (!p_is_abs(d)) {
+        d = p_join(dir, d);
+      }
+      sl_add_uniq(out, p_clean(d));
+      i = i + 1;
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
 // the bins of dependency dep that [dep-bins] names, in call order.
 export fn man_dep_bins(m: Manifest*, dep: string) -> StrList* {
   var l: StrList* = sl_new();

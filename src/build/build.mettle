@@ -1072,6 +1072,7 @@ fn bx_unit_ctx(s: BxSess*, u: BxUnit*) -> GraphCtx* {
     sl_push(c->includes, gen);
   }
   sl_push(c->includes, s->ds->include_dir);
+  sl_extend(c->includes, s->ds->includes);
   c->cwd = s->p->root;
   var board: string = s_empty();
   if (target_is_bare(u->target)) {
@@ -1418,7 +1419,8 @@ fn bx_prepare(s: BxSess*, us: BxUnits*, bin_for_files: string) {
 
 // compiling
 
-// -I for the unit's gen dir (when it has one), then for .mbuild/deps
+// -I for the unit's gen dir (when it has one), for .mbuild/deps, then for
+// the dependencies' own -I directories
 fn bx_add_include(c: Cmd*, p: Project*, ds: DepState*, gen: string) {
   if (slen(gen) > 0) {
     cmd_arg(c, "-I");
@@ -1426,6 +1428,12 @@ fn bx_add_include(c: Cmd*, p: Project*, ds: DepState*, gen: string) {
   }
   cmd_arg(c, "-I");
   cmd_path(c, bx_rel(p, ds->include_dir));
+  var i: int64 = 0;
+  while (i < ds->includes->len) {
+    cmd_arg(c, "-I");
+    cmd_path(c, bx_rel(p, sl_get(ds->includes, i)));
+    i = i + 1;
+  }
 }
 
 // a manifest message names the file by its absolute path: show it from the root
@@ -3447,6 +3455,7 @@ export fn build_shell_open(p: Project*) -> ShellBuild* {
     sl_push(sb->includes, bx_unit_gen(u));
   }
   sl_push(sb->includes, s->ds->include_dir);
+  sl_extend(sb->includes, s->ds->includes);
   var c: Cmd* = tc_cmd(u->m);
   var st: Settings* = bx_add_flags(c, s, u);
   free(st);
@@ -6583,6 +6592,7 @@ export fn build_used_modules(p: Project*, ds: DepState*) -> StrList* {
   var ci: int64 = 0;
   while (ci < 2) {
     sl_push(ctxs[ci]->includes, ds->include_dir);
+    sl_extend(ctxs[ci]->includes, ds->includes);
     ctxs[ci]->cwd = p->root;
     ci = ci + 1;
   }

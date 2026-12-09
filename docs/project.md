@@ -79,7 +79,7 @@ per-OS settings go through `mb_on(os)`.
 | `mb_meta(key, value)` | `description`, `license`, `repository` or `authors`. shown to people who depend on the package. |
 | `mb_targets(csv)` | what `build`, `check` and `doctor` build without `-t`: `"linux"`, `"windows"`, a RISC-V target. default: the host. |
 | `mb_test_targets(csv)` | the targets `mbuild test` runs on as a matrix: `"host, riscv64-linux, riscv32-none:pico2"` ([platforms](platforms.md#testing-on-several-targets)). |
-| `mb_flags(csv)` | raw compiler flags for every compile. prefer typed settings (below). |
+| `mb_flags(csv)` | raw compiler flags for every compile. prefer typed settings (below). a package's `-I` directories here also reach projects that depend on it. |
 | `mb_prelude(on)` | pass `--prelude`, so `std/prelude` is imported everywhere. |
 | `mb_agents(on)` | keep the dependencies block in `AGENT.rules` ([packages](packages.md#agentrules)). default `true`. |
 | `mb_publish_include(csv)` | the files `mbuild publish` packs ([dependencies](dependencies.md#publishing)). |

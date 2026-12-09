@@ -53,6 +53,7 @@ export struct DepState {
   mods: DepModule*;
   n: int64;
   include_dir: string;   // absolute ".mbuild/deps", passed to the compiler as -I
+  includes: StrList*;    // the -I directories in the packages' own [build] flags, absolute
 }
 
 // one (target, profile) build: where things go and which compiler builds it.
@@ -96,6 +97,7 @@ export fn depstate_empty(include_dir: string) -> DepState* {
   d->mods = (DepModule*)0;
   d->n = 0;
   d->include_dir = include_dir;
+  d->includes = sl_new();
   return d;
 }
 

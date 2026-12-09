@@ -2200,9 +2200,35 @@ fn dx_block_man(bl: DxBlock*, name: string) -> Manifest* {
   return bl->mans->items[at];
 }
 
+// a NAME=DIR line for every folder in m's own -I directories, so that the
+// files of the package and an editor resolve `NAME/...` without the flag.
+fn dx_include_lines(dir: string, m: Manifest*, lines: StrList*, used: StrList*) {
+  var incs: StrList* = man_include_dirs(m, dir);
+  defer free(incs);
+  var i: int64 = 0;
+  while (i < incs->len) {
+    var inc: string = sl_get(incs, i);
+    i = i + 1;
+    var files: StrList* = sl_new();
+    var dirs: StrList* = sl_new();
+    sys_list_dir(inc, files, dirs);
+    var k: int64 = 0;
+    while (k < dirs->len) {
+      var name: string = sl_get(dirs, k);
+      k = k + 1;
+      if (man_is_package_name(name) && !s_eq(name, "std") && !s_eq(name, "mbuild") && !sl_has(used, name)) {
+        sl_push(lines, name + "=" + dx_rel(dir, inc + "/" + name));
+        sl_push(used, name);
+      }
+    }
+    free(files);
+    free(dirs);
+  }
+}
+
 // the packages the manifest declares, its path packages, itself
-// (`name=.`) and, for the root, the mbuild API; each names the package's
-// import root.
+// (`name=.`), the folders of its own -I directories and, for the root, the
+// mbuild API; each package line names the package's import root.
 fn dx_block_write(bl: DxBlock*) {
   var cx: DxCx* = bl->cx;
   var p: Project* = cx->p;
@@ -2247,6 +2273,9 @@ fn dx_block_write(bl: DxBlock*) {
     if (own && man_is_package_name(m->name) && !sl_has(used, m->name)) {
       sl_push(lines, m->name + "=" + dx_rel(bl->dir, man_import_dir(m, bl->dir)));
       sl_push(used, m->name);
+    }
+    if (own) {
+      dx_include_lines(bl->dir, m, lines, used);
     }
   }
   if (bl->is_root && slen(p->mbfile) > 0 && !sl_has(used, "mbuild")) {
@@ -2322,6 +2351,13 @@ fn dx_finish(cx: DxCx*, a: DxLockArgs*, mans: DxMans*) -> DepState* {
     pm.checksum = s_empty();
     pm.registry = s_empty();
     depstate_add(ds, pm);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < ds->n) {
+    var incs: StrList* = man_include_dirs(ds->mods[i].man, ds->mods[i].dir);
+    sl_extend_uniq(ds->includes, incs);
+    free(incs);
     i = i + 1;
   }
   var bl: DxBlock* = new DxBlock;

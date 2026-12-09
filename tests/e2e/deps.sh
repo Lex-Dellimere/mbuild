@@ -717,6 +717,22 @@ printf 'import "strutil/strutil";\nfn main() -> int32 { return 0; }\n' >"$P/src/
 mb "$P" tidy
 check "tidy adds the registry dependency" has "$P/mbuild.mettle" 'mb_dep("strutil", "v1.1.0");'
 
+echo "== a dependency's -I directories"
+T="$S/inc"
+rm -rf "$T"
+mkdir -p "$T/lib/src" "$T/lib/ports/host/port" "$T/app/src"
+printf 'import "mbuild/api";\nfn project() {\n  mb_package("plib", "v0.1.0");\n  mb_import_root("src");\n  mb_flags("-I,ports/host");\n}\n' >"$T/lib/mbuild.mettle"
+printf 'export fn pv() -> int32 { return 7; }\n' >"$T/lib/ports/host/port/val.mettle"
+printf 'export fn hv() -> int32 { return 1; }\n' >"$T/lib/ports/host/hostinfo.mettle"
+printf 'import "port/val";\nimport "hostinfo";\nexport fn lv() -> int32 { return pv() + hv(); }\n' >"$T/lib/src/plib.mettle"
+printf 'import "mbuild/api";\nfn project() {\n  mb_package("incapp", "v0.1.0");\n}\nfn deps() {\n  mb_dep_path("plib", "../lib");\n}\n' >"$T/app/mbuild.mettle"
+printf 'import "plib/plib";\nfn main() -> int32 { return lv() - 8; }\n' >"$T/app/src/main.mettle"
+mb "$T/app" run
+check "a dependency's -I directory reaches the build" code_is 0
+check "... with no registry lookup for its folders" hasnt "$S/last.out" "no registry has a package named port"
+check "... its folders are in the package's mettle.deps" has "$T/lib/mettle.deps" "port=./ports/host/port"
+check "... and not in the project's" hasnt "$T/app/mettle.deps" "port="
+
 echo "== a dependency's mbuild.mettle may only declare things"
 T="$S/dd"
 rm -rf "$T"
