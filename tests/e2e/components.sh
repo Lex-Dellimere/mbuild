@@ -121,7 +121,7 @@ fn main(argc: int32, argv: cstring*) -> int32 {
   var name: string = RENDERER_IMPL;
   if (argc > 1) {
     name.chars = (uint8*)argv[1];
-    name.length = (uint64)strlen(argv[1]);
+    name.length = (int64)strlen(argv[1]);
   }
   var r: Renderer__dyn = renderer_new(name);
   println("{name}: {r.cost()}");
