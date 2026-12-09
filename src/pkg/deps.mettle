@@ -2166,6 +2166,7 @@ struct DxBlock {
   local: bool;          // root or a path package: path dependencies apply
   mods: StrList*;       // the selected registry packages
   mans: DxMans*;        // their manifests (parallel to mods)
+  dep_includes: StrList*;  // for the root: the dependencies' -I directories
 }
 
 fn dx_path_by_dir(cx: DxCx*, dir: string) -> DxPath* {
@@ -2200,11 +2201,10 @@ fn dx_block_man(bl: DxBlock*, name: string) -> Manifest* {
   return bl->mans->items[at];
 }
 
-// a NAME=DIR line for every folder in m's own -I directories, so that the
-// files of the package and an editor resolve `NAME/...` without the flag.
-fn dx_include_lines(dir: string, m: Manifest*, lines: StrList*, used: StrList*) {
-  var incs: StrList* = man_include_dirs(m, dir);
-  defer free(incs);
+// a NAME=DIR line for every folder in the -I directories incs, so that files
+// and editors resolve `NAME/...` without the flag; a NAME that is a folder in
+// one of the directories in keep is skipped.
+fn dx_include_lines(dir: string, incs: StrList*, keep: StrList*, lines: StrList*, used: StrList*) {
   var i: int64 = 0;
   while (i < incs->len) {
     var inc: string = sl_get(incs, i);
@@ -2216,7 +2216,13 @@ fn dx_include_lines(dir: string, m: Manifest*, lines: StrList*, used: StrList*) 
     while (k < dirs->len) {
       var name: string = sl_get(dirs, k);
       k = k + 1;
-      if (man_is_package_name(name) && !s_eq(name, "std") && !s_eq(name, "mbuild") && !sl_has(used, name)) {
+      var free_name: bool = man_is_package_name(name) && !s_eq(name, "std") && !s_eq(name, "mbuild");
+      var j: int64 = 0;
+      while (free_name && j < keep->len) {
+        free_name = !fs_is_dir(sl_get(keep, j) + "/" + name);
+        j = j + 1;
+      }
+      if (free_name && !sl_has(used, name)) {
         sl_push(lines, name + "=" + dx_rel(dir, inc + "/" + name));
         sl_push(used, name);
       }
@@ -2228,7 +2234,8 @@ fn dx_include_lines(dir: string, m: Manifest*, lines: StrList*, used: StrList*) 
 
 // the packages the manifest declares, its path packages, itself
 // (`name=.`), the folders of its own -I directories and, for the root, the
-// mbuild API; each package line names the package's import root.
+// folders of its dependencies' -I directories and the mbuild API; each
+// package line names the package's import root.
 fn dx_block_write(bl: DxBlock*) {
   var cx: DxCx* = bl->cx;
   var p: Project* = cx->p;
@@ -2275,8 +2282,21 @@ fn dx_block_write(bl: DxBlock*) {
       sl_push(used, m->name);
     }
     if (own) {
-      dx_include_lines(bl->dir, m, lines, used);
+      var mine: StrList* = man_include_dirs(m, bl->dir);
+      var none: StrList* = sl_new();
+      dx_include_lines(bl->dir, mine, none, lines, used);
+      free(mine);
+      free(none);
     }
+  }
+  if (bl->is_root && bl->dep_includes != (StrList*)0) {
+    var keep: StrList* = sl_new();
+    sl_push(keep, bl->dir);
+    if (m != (Manifest*)0) {
+      sl_add_uniq(keep, man_import_dir(m, bl->dir));
+    }
+    dx_include_lines(bl->dir, bl->dep_includes, keep, lines, used);
+    free(keep);
   }
   if (bl->is_root && slen(p->mbfile) > 0 && !sl_has(used, "mbuild")) {
     sl_push(lines, "mbuild=" + dx_rel(bl->dir, p->state_dir + "/api/mbuild"));
@@ -2369,8 +2389,10 @@ fn dx_finish(cx: DxCx*, a: DxLockArgs*, mans: DxMans*) -> DepState* {
   bl->man = p->man;
   bl->is_root = true;
   bl->local = true;
+  bl->dep_includes = ds->includes;
   dx_block_write(bl);
   bl->is_root = false;
+  bl->dep_includes = (StrList*)0;
   i = 0;
   while (i < cx->paths->len) {
     var lp: DxPath* = dx_path_at(cx, i);

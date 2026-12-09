@@ -731,7 +731,10 @@ mb "$T/app" run
 check "a dependency's -I directory reaches the build" code_is 0
 check "... with no registry lookup for its folders" hasnt "$S/last.out" "no registry has a package named port"
 check "... its folders are in the package's mettle.deps" has "$T/lib/mettle.deps" "port=./ports/host/port"
-check "... and not in the project's" hasnt "$T/app/mettle.deps" "port="
+check "... and in the project's" has "$T/app/mettle.deps" "port=../lib/ports/host/port"
+mkdir -p "$T/app/port"
+mb "$T/app" build
+check "a folder of the project keeps its name" hasnt "$T/app/mettle.deps" "port="
 
 echo "== a dependency's mbuild.mettle may only declare things"
 T="$S/dd"
