@@ -730,8 +730,8 @@ printf 'import "plib/plib";\nfn main() -> int32 { return lv() - 8; }\n' >"$T/app
 mb "$T/app" run
 check "a dependency's -I directory reaches the build" code_is 0
 check "... with no registry lookup for its folders" hasnt "$S/last.out" "no registry has a package named port"
-check "... its folders are in the package's mettle.deps" has "$T/lib/mettle.deps" "port=./ports/host/port"
-check "... and in the project's" has "$T/app/mettle.deps" "port=../lib/ports/host/port"
+check "... its folders are in the project's mettle.deps" has "$T/app/mettle.deps" "port=../lib/ports/host/port"
+check "... and not in the package's, where they would beat its -I" hasnt "$T/lib/mettle.deps" "port="
 mkdir -p "$T/app/port"
 mb "$T/app" build
 check "a folder of the project keeps its name" hasnt "$T/app/mettle.deps" "port="

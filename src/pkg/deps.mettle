@@ -2233,9 +2233,10 @@ fn dx_include_lines(dir: string, incs: StrList*, keep: StrList*, lines: StrList*
 }
 
 // the packages the manifest declares, its path packages, itself
-// (`name=.`), the folders of its own -I directories and, for the root, the
-// folders of its dependencies' -I directories and the mbuild API; each
-// package line names the package's import root.
+// (`name=.`) and, for the root, the folders of its dependencies' -I
+// directories and the mbuild API; each package line names the package's
+// import root. a package's own block maps no -I folder: a line there would
+// beat the -I a build of the package passes for its target.
 fn dx_block_write(bl: DxBlock*) {
   var cx: DxCx* = bl->cx;
   var p: Project* = cx->p;
@@ -2280,13 +2281,6 @@ fn dx_block_write(bl: DxBlock*) {
     if (own && man_is_package_name(m->name) && !sl_has(used, m->name)) {
       sl_push(lines, m->name + "=" + dx_rel(bl->dir, man_import_dir(m, bl->dir)));
       sl_push(used, m->name);
-    }
-    if (own) {
-      var mine: StrList* = man_include_dirs(m, bl->dir);
-      var none: StrList* = sl_new();
-      dx_include_lines(bl->dir, mine, none, lines, used);
-      free(mine);
-      free(none);
     }
   }
   if (bl->is_root && bl->dep_includes != (StrList*)0) {
