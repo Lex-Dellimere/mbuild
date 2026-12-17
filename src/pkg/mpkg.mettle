@@ -1,4 +1,4 @@
-// mpkg: runs `mettle pkg`, the compiler's package manager, and reads mettle.package and mettle.lock.
+// runs mettle pkg, the compiler's package manager, and reads mettle.package and mettle.lock
 import "std/mem";
 import "../core/base";
 import "../core/path";
@@ -341,7 +341,13 @@ export fn mp_newest(info: MpInfo*, spec: string) -> string {
 
 // name at version, installed through a project of its own under base;
 // the package's directory, "" (with the reason in err) when it failed
-export fn mp_fetch(p: Project*, base: string, name: string, version: string, err: string*) -> string {
+export fn mp_fetch(
+  p: Project*,
+  base: string,
+  name: string,
+  version: string,
+  err: string*
+) -> string {
   var v: string = mp_bare(version);
   var dir: string = base + "/" + name + "-" + v;
   var pkg: string = dir + "/.mettle/packages/" + name + "-" + v;

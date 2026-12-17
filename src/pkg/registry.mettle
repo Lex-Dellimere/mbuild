@@ -150,12 +150,14 @@ fn rgx_lookup(p: Project*, name: string) -> string {
   rgx_sl_free(l->urls);
   free(l);
   if (at < 0) {
-    g_rgx_err = "unknown registry " + name + "\n  help: declare it in mbuild.mettle: mb_registry(\"" + name + "\", \"https://...\")";
+    g_rgx_err = "unknown registry " + name
+      + "\n  help: declare it in mbuild.mettle: mb_registry(\"" + name + "\", \"https://...\")";
     return s_empty();
   }
   if (slen(url) == 0) {
     if (s_eq(name, "default")) {
-      g_rgx_err = "no default registry is configured\n  help: set MBUILD_REGISTRY, or declare one in mbuild.mettle: mb_registry(\"name\", \"https://...\")";
+      g_rgx_err = "no default registry is configured\n  help: set MBUILD_REGISTRY, "
+        + "or declare one in mbuild.mettle: mb_registry(\"name\", \"https://...\")";
     } else {
       g_rgx_err = "registry " + name + " has no url";
     }
@@ -299,8 +301,10 @@ fn rgx_check_members(tar: Tool, archive: string) -> string {
     var long_line: string = sl_get(long_lines, i);
     var kind: int32 = s_byte(long_line, 0);
     // bsdtar lists a hard link as a plain file "... a link to b"
-    if ((kind != 45 && kind != 100) || s_contains(long_line, " link to ") || s_contains(long_line, " -> ")) {
-      return p_base(archive) + ": member `" + name + "` is not a regular file or directory; refusing to extract it";
+    var link_like: bool = s_contains(long_line, " link to ") || s_contains(long_line, " -> ");
+    if ((kind != 45 && kind != 100) || link_like) {
+      return p_base(archive) + ": member `" + name
+        + "` is not a regular file or directory; refusing to extract it";
     }
     var why: string = rgx_bad_name(name);
     if (slen(why) > 0) {
@@ -316,7 +320,8 @@ fn rgx_check_members(tar: Tool, archive: string) -> string {
 export fn reg_check_archive(archive: string) -> string {
   var tar: Tool = rgx_tar();
   if (!tool_found(tar)) {
-    return "cannot find `tar` (needed to unpack " + p_base(archive) + ")\n  help: install tar and put it on PATH, or set MBUILD_TAR to its path";
+    return "cannot find `tar` (needed to unpack " + p_base(archive)
+      + ")\n  help: install tar and put it on PATH, or set MBUILD_TAR to its path";
   }
   return rgx_check_members(tar, archive);
 }
@@ -403,7 +408,8 @@ export fn reg_is_registry(dir: string) -> bool {
 }
 
 fn rgx_not_registry(dir: string) -> string {
-  return dir + " is not a registry (it has no v1/index.txt)\n  help: create one with mbuild registry init " + dir;
+  return dir + " is not a registry (it has no v1/index.txt)"
+    + "\n  help: create one with mbuild registry init " + dir;
 }
 
 fn rgx_bare(version: string) -> string {
@@ -572,7 +578,11 @@ export fn reg_add(r: RegRelease*) -> string {
   if (slen(needs) == 0) {
     needs = "-";
   }
-  sl_push(lines, "release\t" + version + "\t" + r->sha + "\t" + r->size + "\t" + compiler + "\tlive\t" + needs);
+  sl_push(
+    lines,
+    "release\t" + version + "\t" + r->sha + "\t" + r->size + "\t" + compiler + "\tlive\t"
+      + needs
+  );
   var ok: bool = rgx_write_lines(file, lines);
   rgx_sl_free(lines);
   if (!ok) {
