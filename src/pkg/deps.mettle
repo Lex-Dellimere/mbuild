@@ -586,7 +586,7 @@ fn dx_spec_min(cx: DxCx*, name: string, spec: string, cur: StrList*) -> string {
   }
   var v: string = mp_newest(info, spec);
   if (slen(v) == 0) {
-    dx_fail(name + ": the registry has no version " + spec + " accepts (it has " + sl_join(info->vers, ", ") + ")");
+    dx_fail("the registry has no version of " + name + " that " + spec + " accepts (it has " + sl_join(info->vers, ", ") + ")");
   }
   return v;
 }
@@ -772,6 +772,7 @@ fn dx_install(cx: DxCx*, reqs: StrList*, force: bool) {
   var r: Captured = mp_run(p, p->root, args);
   free(args);
   var lines: StrList* = s_lines(r.out);
+  var why: StrList* = sl_new();
   i = 0;
   while (i < lines->len) {
     var l: string = s_trim(sl_get(lines, i));
@@ -780,14 +781,22 @@ fn dx_install(cx: DxCx*, reqs: StrList*, force: bool) {
       status("Installed", s_from(l, 10));
     } else if (s_starts(l, "removed ")) {
       verbose("mettle pkg removed " + s_from(l, 8));
-    } else if (r.code == 0 && slen(l) > 0) {
-      note(l);
+    } else if (s_starts(l, "warning: ")) {
+      warn(s_from(l, 9));
+    } else if (slen(l) > 0) {
+      sl_push(why, l);
     }
   }
   free(lines);
   if (r.code != 0) {
-    dx_fail("mettle pkg install: " + s_trim(r.out));
+    dx_fail("mettle pkg install: " + sl_join(why, "\n  "));
   }
+  i = 0;
+  while (i < why->len) {
+    note(sl_get(why, i));
+    i = i + 1;
+  }
+  free(why);
 }
 
 // .mbuild/deps/NAME links to every package of the build, so that `-I
@@ -1948,7 +1957,7 @@ fn dx_pick_for_get(p: Project*, name: string, want: string) -> string {
   }
   var v: string = mp_newest(info, want);
   if (slen(v) == 0) {
-    dx_fail(name + ": the registry has no version " + want + " accepts (it has " + sl_join(info->vers, ", ") + ")");
+    dx_fail("the registry has no version of " + name + " that " + want + " accepts (it has " + sl_join(info->vers, ", ") + ")");
   }
   return sv_canonical(v);
 }
