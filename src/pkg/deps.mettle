@@ -1,4 +1,4 @@
-// deps: the requirement graph, minimal version selection, mbuild.lock, the packages under .mbuild/deps and the managed mettle.deps blocks.
+// deps: path packages, the requirements mettle pkg installs, and the managed mettle.deps blocks.
 
 import "std/mem";
 import "../core/base";
@@ -9,6 +9,7 @@ import "../model/semver";
 import "../model/manifest";
 import "../model/project";
 import "registry";
+import "mpkg";
 import "../config/config";
 import "../config/mbfile";
 import "../build/scan";
@@ -17,30 +18,6 @@ import "../build/toolchain";
 import "../core/sys_linux" if linux;
 import "../core/sys_windows" if windows;
 
-// small containers
-
-// one requirement: `from` requires module at spec.
-struct DxReq {
-  module: string;
-  spec: string;
-  from: string;      // "mbuild.mettle", "textfmt v0.1.0", "path package x"
-  root: bool;        // stated by the root manifest itself
-  label: string;     // the version it resolved to
-  fresh: bool;       // "latest" resolved now (not from the lock)
-}
-
-// one package of the graph and the versions of it that were visited.
-struct DxMod {
-  module: string;
-  reqs: DxReqs*;
-  labels: StrList*;     // visited versions
-  sel: int64;           // selected index into labels, -1 when nothing live requires it
-  mans: DxMans*;        // the manifest of each visited version (parallel to labels)
-  rep: ReplaceSpec*;    // its [replace] { version = ... } entry, 0 when none
-  rep_req: DxReq*;      // the requirement the replacement stands for
-  ix: RegIndex*;        // its registry index, 0 until needed
-}
-
 // a [replace] { path = ... } package: a link to a local directory.
 struct DxRPath {
   module: string;
@@ -48,7 +25,6 @@ struct DxRPath {
   dir: string;          // absolute, cleaned
   man: Manifest*;
   local: bool;          // from mbuild.local.mettle
-  reqs: DxReqs*;        // what required it (shown by `why`)
 }
 
 // a local { path = ... } package.
@@ -57,31 +33,6 @@ struct DxPath {
   rel: string;          // the path as written
   dir: string;          // absolute
   man: Manifest*;       // 0 when it has no mbuild.mettle
-}
-
-struct DxLock {
-  exists: bool;
-  text: string;
-  mods: StrList*;
-  vers: StrList*;
-  regs: StrList*;
-  shas: StrList*;
-  reqs: string;
-}
-
-struct DxCx {
-  p: Project*;
-  lock: DxLock*;
-  unpin: StrList*;      // packages whose lock pins are ignored
-  mods: DxMods*;
-  paths: DxPaths*;
-  queue: DxReqs*;
-  reqs_hash: string;
-  rpaths: DxRPaths*;
-  hints: StrList*;      // "package line": `latest` resolves inside that line
-  local_names: StrList*;  // packages replaced by mbuild.local.mettle
-  published: StrList*;  // names the root block of mettle.deps publishes
-  deps_root: string;    // where registry packages are: .mbuild/deps or vendor
 }
 
 struct DxRPaths {
@@ -103,57 +54,6 @@ fn drp_push(l: DxRPaths*, v: DxRPath*) {
     var nc: int64 = l->cap * 2;
     if (nc < 8) { nc = 8; }
     l->items = (DxRPath**)realloc(l->items, nc * 8);
-    l->cap = nc;
-  }
-  l->items[l->len] = v;
-  l->len = l->len + 1;
-}
-
-// typed pointer lists (the memory analyser follows typed stores).
-struct DxReqs {
-  items: DxReq**;
-  len: int64;
-  cap: int64;
-}
-
-fn drq_new() -> DxReqs* {
-  var l: DxReqs* = new DxReqs;
-  l->items = (DxReq**)0;
-  l->len = 0;
-  l->cap = 0;
-  return l;
-}
-
-fn drq_push(l: DxReqs*, v: DxReq*) {
-  if (l->len >= l->cap) {
-    var nc: int64 = l->cap * 2;
-    if (nc < 8) { nc = 8; }
-    l->items = (DxReq**)realloc(l->items, nc * 8);
-    l->cap = nc;
-  }
-  l->items[l->len] = v;
-  l->len = l->len + 1;
-}
-
-struct DxMods {
-  items: DxMod**;
-  len: int64;
-  cap: int64;
-}
-
-fn dmo_new() -> DxMods* {
-  var l: DxMods* = new DxMods;
-  l->items = (DxMod**)0;
-  l->len = 0;
-  l->cap = 0;
-  return l;
-}
-
-fn dmo_push(l: DxMods*, v: DxMod*) {
-  if (l->len >= l->cap) {
-    var nc: int64 = l->cap * 2;
-    if (nc < 8) { nc = 8; }
-    l->items = (DxMod**)realloc(l->items, nc * 8);
     l->cap = nc;
   }
   l->items[l->len] = v;
@@ -210,39 +110,45 @@ fn dma_push(l: DxMans*, v: Manifest*) {
   l->len = l->len + 1;
 }
 
+struct DxCx {
+  p: Project*;
+  paths: DxPaths*;
+  rpaths: DxRPaths*;
+  local_names: StrList*;  // packages replaced by mbuild.local.mettle
+  published: StrList*;    // names the root block of mettle.deps publishes
+  pick_names: StrList*;   // the packages mettle.lock installed
+  pick_vers: StrList*;    // "1.2.0"
+  pick_shas: StrList*;
+}
+
 // messages already printed, as a newline-framed set.
 var g_dx_said: string;
-var g_dx_forced: string;
-
-// mbuild update / fetch: refresh the index of every package resolved.
-var g_dx_refresh: bool = false;
-// packages whose index was refreshed by this process (once per command).
-var g_dx_refreshed: StrList* = 0;
-// mbuild update --all: dx_ensure stops before changing anything when a
-// package the root does not require has a newer version in its line, and
-// lists those (package, version) here instead.
-var g_dx_raise_all: bool = false;
-var g_dx_raise_mods: StrList* = 0;
-var g_dx_raise_vers: StrList* = 0;
-
-// a snapshot of mbuild.mettle, mbuild.local.mettle, mbuild.lock and
-// .mbuild/local.lock taken by the commands that edit them: an error that
+// a snapshot of the files the commands that edit them change: an error that
 // stops the process writes it back.
 var g_dx_guard: DepSnap* = 0;
 var g_dx_local_noted: bool = false;
 var g_dx_md_checked: bool = false;
+var g_dx_lock_noted: bool = false;
 // auto-add lookups of this process, found or not.
 var g_dx_looked: StrList* = 0;
-// resolve from the registry even when vendor/ exists (vendor, get, ...).
-var g_dx_no_vendor: bool = false;
-// indexes are kept for the whole command (registry.mettle may cache them).
-var g_dx_last_ix: RegIndex* = 0;
+// "name 1.2.0": the least version get, update and apply require of a package.
+var g_dx_raise: StrList* = 0;
 
-fn dx_mbfile_path(p: Project*) -> string {
-  if (slen(p->mbfile) > 0) {
-    return p->mbfile;
-  }
-  return p->root + "/mbuild.mettle";
+fn dx_cx_new(p: Project*) -> DxCx* {
+  var cx: DxCx* = new DxCx;
+  cx->p = p;
+  cx->paths = dpa_new();
+  cx->rpaths = drp_new();
+  cx->local_names = dx_local_replaced(p);
+  cx->published = sl_new();
+  cx->pick_names = sl_new();
+  cx->pick_vers = sl_new();
+  cx->pick_shas = sl_new();
+  return cx;
+}
+
+fn dx_path_at(cx: DxCx*, i: int64) -> DxPath* {
+  return cx->paths->items[i];
 }
 
 fn dx_snap_take(p: Project*) -> DepSnap* {
@@ -252,8 +158,8 @@ fn dx_snap_take(p: Project*) -> DepSnap* {
   s->present = sl_new();
   sl_push(s->files, dx_mbfile_path(p));
   sl_push(s->files, p->root + "/mbuild.local.mettle");
-  sl_push(s->files, p->root + "/mbuild.lock");
-  sl_push(s->files, p->state_dir + "/local.lock");
+  sl_push(s->files, p->root + "/mettle.package");
+  sl_push(s->files, p->root + "/mettle.lock");
   var i: int64 = 0;
   while (i < s->files->len) {
     var r: FsRead = fs_read(sl_get(s->files, i));
@@ -267,6 +173,24 @@ fn dx_snap_take(p: Project*) -> DepSnap* {
     i = i + 1;
   }
   return s;
+}
+
+fn dx_guard_restore() {
+  if (g_dx_guard == (DepSnap*)0) {
+    return;
+  }
+  var s: DepSnap* = g_dx_guard;
+  g_dx_guard = (DepSnap*)0;
+  if (dx_snap_write(s)) {
+    err_line("  Restored mbuild.mettle, mettle.package and mettle.lock");
+  }
+}
+
+fn dx_mbfile_path(p: Project*) -> string {
+  if (slen(p->mbfile) > 0) {
+    return p->mbfile;
+  }
+  return p->root + "/mbuild.mettle";
 }
 
 // writes the snapshot back; true when a file changed.
@@ -298,18 +222,6 @@ fn dx_arm(p: Project*) {
 
 fn dx_disarm() {
   g_dx_guard = (DepSnap*)0;
-}
-
-fn dx_guard_restore() {
-  if (g_dx_guard == (DepSnap*)0) {
-    return;
-  }
-  var s: DepSnap* = g_dx_guard;
-  g_dx_guard = (DepSnap*)0;
-  if (dx_snap_write(s)) {
-    sys_remove_file(p_dir(sl_get(s->files, 3)) + "/deps.stamp");
-    err_line("  Restored mbuild.mettle and mbuild.lock");
-  }
 }
 
 fn dx_fail(msg: string) {
@@ -348,22 +260,8 @@ fn dx_announce(verb: string, module: string, version_text: string, key: string) 
   }
 }
 
-// paths and files
-
 fn dx_deps_dir(p: Project*) -> string {
   return p->state_dir + "/deps";
-}
-
-fn dx_lock_path(p: Project*) -> string {
-  return p->root + "/mbuild.lock";
-}
-
-fn dx_stamp_path(p: Project*) -> string {
-  return p->state_dir + "/deps.stamp";
-}
-
-fn dx_vendor_dir(p: Project*) -> string {
-  return p->root + "/vendor";
 }
 
 // target relative to base ("./x", "../x"), or target when on another drive.
@@ -408,15 +306,6 @@ export fn dx_rel(base: string, target: string) -> string {
   return joined;
 }
 
-fn dx_parse_manifest(text: string, dir: string, label: string) -> Manifest* {
-  var doc: Toml* = toml_parse(text, label);
-  var m: Manifest* = man_parse(doc, dir);
-  if (slen(m->error) > 0) {
-    warn(m->error);
-  }
-  return m;
-}
-
 // the configuration of a path package or path replacement; 0 when it
 // has no mbuild.mettle.
 fn dx_local_manifest(p: Project*, dir: string, key: string) -> Manifest* {
@@ -427,151 +316,6 @@ fn dx_local_manifest(p: Project*, dir: string, key: string) -> Manifest* {
     return (Manifest*)0;
   }
   return cfg_load_dir(p, dir, key);
-}
-
-// the lock
-
-fn dx_local_lock_path(p: Project*) -> string {
-  return p->state_dir + "/local.lock";
-}
-
-fn dx_is_marker(t: string) -> bool {
-  return s_starts(t, "<<<<<<<") || s_starts(t, "=======") || s_starts(t, ">>>>>>>") || s_starts(t, "|||||||");
-}
-
-fn dx_is_commit(s: string) -> bool {
-  if (slen(s) != 40) {
-    return false;
-  }
-  var i: int64 = 0;
-  while (i < 40) {
-    if (!is_hex_b(s_byte(s, i))) {
-      return false;
-    }
-    i = i + 1;
-  }
-  return true;
-}
-
-fn dx_lock_new() -> DxLock* {
-  var l: DxLock* = new DxLock;
-  l->exists = false;
-  l->text = s_empty();
-  l->mods = sl_new();
-  l->vers = sl_new();
-  l->regs = sl_new();
-  l->shas = sl_new();
-  l->reqs = s_empty();
-  return l;
-}
-
-// a git-era lock ("module version commit"): its pins are dropped.
-fn dx_git_era(lines: StrList*) -> bool {
-  var i: int64 = 0;
-  while (i < lines->len) {
-    var t: string = s_trim(sl_get(lines, i));
-    i = i + 1;
-    if (s_eq(t, "# module version commit")) {
-      return true;
-    }
-    if (slen(t) > 0 && !s_starts(t, "#")) {
-      var f: StrList* = s_fields(t);
-      var old: bool = f->len == 3 && dx_is_commit(sl_get(f, 2));
-      free(f);
-      if (old) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// the lock this command reads: .mbuild/local.lock while mbuild.local.mettle
-// replaces packages (when it exists), else mbuild.lock. a lock with merge
-// conflict markers is repaired: every package line of both sides, the
-// higher version of a package listed twice, and a stale requirements line.
-fn dx_lock_read_file(p: Project*, file: string) -> DxLock* {
-  var l: DxLock* = dx_lock_new();
-  var r: FsRead = fs_read(file);
-  if (!r.ok) {
-    return l;
-  }
-  l->exists = true;
-  l->text = r.data;
-  var lines: StrList* = s_lines(r.data);
-  if (dx_git_era(lines)) {
-    free(lines);
-    if (p->opts->locked) {
-      dx_fail_hint(p_base(file) + " is from the git era and --locked forbids re-resolving it", "run mbuild once without --locked");
-    }
-    if (dx_once("git era " + file)) {
-      note(p_base(file) + " is from the git era and is re-resolved");
-    }
-    return l;
-  }
-  var conflicted: bool = false;
-  var i: int64 = 0;
-  while (i < lines->len) {
-    if (dx_is_marker(sl_get(lines, i))) {
-      conflicted = true;
-    }
-    i = i + 1;
-  }
-  if (conflicted) {
-    if (p->opts->locked) {
-      dx_fail_hint(p_base(file) + " has merge conflict markers", "run any mbuild command without --locked to repair it, then commit");
-    }
-    if (dx_once("repaired " + file)) {
-      status("Repaired", "merge conflict in " + p_base(file));
-    }
-  }
-  var base_side: bool = false;
-  i = 0;
-  while (i < lines->len) {
-    var t: string = s_trim(sl_get(lines, i));
-    i = i + 1;
-    if (s_starts(t, "|||||||")) {
-      base_side = true;
-      continue;
-    }
-    if (s_starts(t, "=======") || s_starts(t, "<<<<<<<") || s_starts(t, ">>>>>>>")) {
-      base_side = false;
-      continue;
-    }
-    if (base_side) {
-      continue;
-    }
-    if (s_starts(t, "# requirements ")) {
-      if (!conflicted) {
-        l->reqs = s_trim(s_from(t, slen("# requirements ")));
-      }
-    } else if (slen(t) > 0 && !s_starts(t, "#")) {
-      var f: StrList* = s_fields(t);
-      if (f->len >= 4) {
-        var at: int64 = sl_index(l->mods, sl_get(f, 0));
-        if (at < 0) {
-          sl_push(l->mods, sl_get(f, 0));
-          sl_push(l->vers, sl_get(f, 1));
-          sl_push(l->regs, sl_get(f, 2));
-          sl_push(l->shas, s_lower(sl_get(f, 3)));
-        } else if (sv_is(sl_get(f, 1)) && sv_is(sl_get(l->vers, at)) && sv_cmp(sl_get(f, 1), sl_get(l->vers, at)) > 0) {
-          sl_set(l->vers, at, sl_get(f, 1));
-          sl_set(l->regs, at, sl_get(f, 2));
-          sl_set(l->shas, at, s_lower(sl_get(f, 3)));
-        }
-      }
-      free(f);
-    }
-  }
-  free(lines);
-  return l;
-}
-
-fn dx_lock_read(p: Project*) -> DxLock* {
-  if (dx_local_replaced(p)->len > 0 && fs_is_file(dx_local_lock_path(p))) {
-    return dx_lock_read_file(p, dx_local_lock_path(p));
-  }
-  return dx_lock_read_file(p, dx_lock_path(p));
 }
 
 // the packages mbuild.local.mettle replaces.
@@ -585,96 +329,6 @@ fn dx_local_replaced(p: Project*) -> StrList* {
     i = i + 1;
   }
   return names;
-}
-
-struct DxLockArgs {
-  mods: StrList*;
-  vers: StrList*;
-  regs: StrList*;
-  shas: StrList*;
-  reqs: string;
-}
-
-fn dx_args_new(reqs: string) -> DxLockArgs* {
-  var a: DxLockArgs* = new DxLockArgs;
-  a->mods = sl_new();
-  a->vers = sl_new();
-  a->regs = sl_new();
-  a->shas = sl_new();
-  a->reqs = reqs;
-  return a;
-}
-
-fn dx_lock_render(a: DxLockArgs*) -> string {
-  var order: StrList* = sl_copy(a->mods);
-  sl_sort(order);
-  var b: Buf* = buf_new();
-  buf_line(b, "# mbuild.lock: generated by mbuild. Commit it.");
-  buf_line(b, "# format 3");
-  buf_line(b, "# requirements " + a->reqs);
-  var i: int64 = 0;
-  while (i < order->len) {
-    var at: int64 = sl_index(a->mods, sl_get(order, i));
-    buf_line(b, sl_get(a->mods, at) + " " + sl_get(a->vers, at) + " " + sl_get(a->regs, at) + " " + sl_get(a->shas, at));
-    i = i + 1;
-  }
-  free(order);
-  return buf_take(b);
-}
-
-// announces what changes between two locks.
-fn dx_lock_diff(old: DxLock*, a: DxLockArgs*) {
-  var i: int64 = 0;
-  while (i < a->mods->len) {
-    var m: string = sl_get(a->mods, i);
-    var v: string = sl_get(a->vers, i);
-    var at: int64 = sl_index(old->mods, m);
-    if (at < 0) {
-      dx_announce("Adding", m, v + " (registry " + sl_get(a->regs, i) + ")", v);
-    } else if (!s_eq(sl_get(old->vers, at), v)) {
-      dx_announce("Updating", m, sl_get(old->vers, at) + " -> " + v, v);
-    }
-    i = i + 1;
-  }
-  i = 0;
-  while (i < old->mods->len) {
-    var om: string = sl_get(old->mods, i);
-    if (!sl_has(a->mods, om)) {
-      dx_announce("Removing", om, sl_get(old->vers, i), "-");
-    }
-    i = i + 1;
-  }
-}
-
-// context, path packages, requirement hash
-
-fn dx_cx_new(p: Project*) -> DxCx* {
-  var cx: DxCx* = new DxCx;
-  cx->p = p;
-  cx->local_names = dx_local_replaced(p);
-  cx->rpaths = drp_new();
-  cx->hints = sl_new();
-  cx->published = sl_new();
-  cx->lock = dx_lock_read(p);
-  cx->unpin = sl_new();
-  cx->mods = dmo_new();
-  cx->paths = dpa_new();
-  cx->queue = drq_new();
-  cx->reqs_hash = s_empty();
-  cx->deps_root = dx_deps_dir(p);
-  return cx;
-}
-
-fn dx_path_at(cx: DxCx*, i: int64) -> DxPath* {
-  return cx->paths->items[i];
-}
-
-fn dx_mod_at(cx: DxCx*, i: int64) -> DxMod* {
-  return cx->mods->items[i];
-}
-
-fn dx_req_at(l: DxReqs*, i: int64) -> DxReq* {
-  return l->items[i];
 }
 
 // a path package's declared name must be the key it is imported by
@@ -828,7 +482,6 @@ fn dx_collect_rpaths(cx: DxCx*) {
       }
     }
     rp->local = rs->local;
-    rp->reqs = drq_new();
     drp_push(cx->rpaths, rp);
   }
 }
@@ -842,73 +495,6 @@ fn dx_rpath_find(cx: DxCx*, module: string) -> DxRPath* {
     i = i + 1;
   }
   return (DxRPath*)0;
-}
-
-fn dx_hash_manifest(h: Hasher*, m: Manifest*) {
-  h_str(h, m->name);
-  if (slen(m->import_root) > 0) {
-    h_str(h, "import-root " + m->import_root);
-  }
-  var i: int64 = 0;
-  while (i < m->ndeps) {
-    var d: DepSpec* = man_dep(m, i);
-    h_str(h, d->key);
-    h_str(h, d->version);
-    h_str(h, d->path);
-    h_str(h, d->registry);
-    i = i + 1;
-  }
-}
-
-fn dx_hash_replace(h: Hasher*, rs: ReplaceSpec*) {
-  h_str(h, "replace");
-  h_str(h, rs->module);
-  h_str(h, rs->path);
-  h_str(h, rs->version);
-}
-
-fn dx_compute_reqs_hash(cx: DxCx*) -> string {
-  var h: Hasher = h_new();
-  h_str(&h, "mbuild-requirements-3");
-  dx_hash_manifest(&h, cx->p->man);
-  var i: int64 = 0;
-  while (i < cx->paths->len) {
-    var pp: DxPath* = dx_path_at(cx, i);
-    h_str(&h, "path");
-    h_str(&h, pp->key);
-    h_str(&h, pp->rel);
-    if (pp->man != (Manifest*)0) {
-      dx_hash_manifest(&h, pp->man);
-    }
-    i = i + 1;
-  }
-  var m: Manifest* = cx->p->man;
-  i = 0;
-  while (i < m->nreplaces) {
-    if (!m->replaces[i].local) {
-      dx_hash_replace(&h, &m->replaces[i]);
-    }
-    i = i + 1;
-  }
-  return h_hex(&h);
-}
-
-// the stamp's view of mbuild.local.mettle's replacements.
-fn dx_local_hash(p: Project*) -> string {
-  var h: Hasher = h_new();
-  var any: bool = false;
-  var i: int64 = 0;
-  while (i < p->man->nreplaces) {
-    if (p->man->replaces[i].local) {
-      dx_hash_replace(&h, &p->man->replaces[i]);
-      any = true;
-    }
-    i = i + 1;
-  }
-  if (!any) {
-    return "-";
-  }
-  return h_hex(&h);
 }
 
 // the root itself, a path package or a path replacement: never fetched.
@@ -933,1120 +519,162 @@ fn dx_is_local_module(cx: DxCx*, module: string) -> bool {
   return false;
 }
 
-fn dx_mod_find(cx: DxCx*, module: string) -> DxMod* {
-  var i: int64 = 0;
-  while (i < cx->mods->len) {
-    var m: DxMod* = dx_mod_at(cx, i);
-    if (s_eq(m->module, module)) {
-      return m;
-    }
-    i = i + 1;
+// a mettle.deps directory that mettle pkg wrote
+fn dx_pkg_managed(dir: string) -> bool {
+  var d: string = dir;
+  if (s_starts(d, "./")) {
+    d = s_from(d, 2);
   }
-  return (DxMod*)0;
+  return s_starts(d, ".mettle/packages/");
 }
 
-fn dx_mod_get(cx: DxCx*, module: string) -> DxMod* {
-  var m: DxMod* = dx_mod_find(cx, module);
-  if (m == (DxMod*)0) {
-    m = new DxMod;
-    m->module = module;
-    m->reqs = drq_new();
-    m->labels = sl_new();
-    m->sel = -1;
-    m->mans = dma_new();
-    m->rep = (ReplaceSpec*)0;
-    m->rep_req = (DxReq*)0;
-    m->ix = (RegIndex*)0;
-    dmo_push(cx->mods, m);
+// the directory of a registry package mettle pkg installed, "" when none
+fn dx_pick_dir(cx: DxCx*, name: string) -> string {
+  var at: int64 = sl_index(cx->pick_names, name);
+  if (at < 0) {
+    return s_empty();
   }
-  return m;
+  return cx->p->root + "/.mettle/packages/" + name + "-" + sl_get(cx->pick_vers, at);
 }
 
-fn dx_first_from(m: DxMod*) -> string {
-  if (m->reqs->len > 0) {
-    return dx_req_at(m->reqs, 0)->from;
+// a dependency the registry provides: not local, or replaced only by
+// mbuild.local.mettle, which leaves mettle.package and mettle.lock alone
+fn dx_from_registry(cx: DxCx*, d: DepSpec*) -> bool {
+  if (slen(d->path) > 0) {
+    return false;
   }
-  return "mbuild.mettle";
+  var rp: DxRPath* = dx_rpath_find(cx, d->key);
+  if (rp != (DxRPath*)0) {
+    return rp->local;
+  }
+  return !dx_is_local_module(cx, d->key);
 }
 
-// registries and versions
-
-fn dx_reg_names(p: Project*) -> string {
-  var l: RegList* = reg_list(p);
-  var s: string = sl_join(l->names, ", ");
-  free(l);
-  return s;
-}
-
-fn dx_ix_err(ix: RegIndex*) -> string {
-  if (slen(ix->err) > 0) {
-    return ix->err;
-  }
-  return reg_error();
-}
-
-// the registry a package is pinned to: the root's mb_dep_from, else the
-// lock's; "" for the search order.
-fn dx_pinned(cx: DxCx*, module: string) -> string {
-  var d: DepSpec* = man_dep_find(cx->p->man, module);
-  if (d != (DepSpec*)0 && slen(d->path) == 0 && slen(d->registry) > 0) {
-    return d->registry;
-  }
-  var li: int64 = sl_index(cx->lock->mods, module);
-  if (li >= 0) {
-    return sl_get(cx->lock->regs, li);
-  }
-  return s_empty();
-}
-
-// package names mbuild knows, with where it knows them from (typo help).
-fn dx_known_names(cx: DxCx*, names: StrList*, wheres: StrList*) {
-  var i: int64 = 0;
-  while (i < cx->p->man->ndeps) {
-    var d: DepSpec* = man_dep(cx->p->man, i);
-    if (!sl_has(names, d->key)) {
-      sl_push(names, d->key);
-      sl_push(wheres, "in mbuild.mettle");
-    }
-    i = i + 1;
-  }
-  i = 0;
-  while (i < cx->lock->mods->len) {
-    if (!sl_has(names, sl_get(cx->lock->mods, i))) {
-      sl_push(names, sl_get(cx->lock->mods, i));
-      sl_push(wheres, "in mbuild.lock");
-    }
-    i = i + 1;
-  }
-  i = 0;
-  while (i < cx->mods->len) {
-    if (!sl_has(names, dx_mod_at(cx, i)->module)) {
-      sl_push(names, dx_mod_at(cx, i)->module);
-      sl_push(wheres, "in the dependency graph");
-    }
-    i = i + 1;
-  }
-  // the cached indexes: $MBUILD_HOME/registry/<registry>@<hash>/index/<name>
-  var rdir: string = fs_mbuild_home() + "/registry";
-  var rf: StrList* = sl_new();
-  var regs: StrList* = sl_new();
-  if (sys_list_dir(rdir, rf, regs)) {
-    var a: int64 = 0;
-    while (a < regs->len) {
-      var files: StrList* = sl_new();
-      var dirs: StrList* = sl_new();
-      if (sys_list_dir(rdir + "/" + sl_get(regs, a) + "/index", files, dirs)) {
-        var b: int64 = 0;
-        while (b < files->len) {
-          var n: string = sl_get(files, b);
-          if (man_is_package_name(n) && !sl_has(names, n)) {
-            sl_push(names, n);
-            sl_push(wheres, "in a cached registry index");
-          }
-          b = b + 1;
-        }
-      }
-      free(files);
-      free(dirs);
-      a = a + 1;
-    }
-  }
-  free(rf);
-  free(regs);
-}
-
-// "did you mean strutil? (in mbuild.lock)", or "".
-fn dx_suggest(cx: DxCx*, module: string) -> string {
-  var names: StrList* = sl_new();
-  var wheres: StrList* = sl_new();
-  dx_known_names(cx, names, wheres);
-  var best: int64 = -1;
-  var best_d: int64 = 3;
-  var i: int64 = 0;
-  while (i < names->len) {
-    var d: int64 = man_edit_distance(module, sl_get(names, i));
-    if (d > 0 && d < best_d) {
-      best_d = d;
-      best = i;
-    }
-    i = i + 1;
-  }
-  var said: string = "";
-  if (best >= 0) {
-    said = "did you mean " + sl_get(names, best) + "? (" + sl_get(wheres, best) + ")";
-  }
-  free(names);
-  free(wheres);
-  return said;
-}
-
-fn dx_fail_missing(cx: DxCx*, module: string, from: string, pin: string) {
-  var msg: string = "no registry has a package named " + module + " (required by " + from + "; searched " + dx_reg_names(cx->p) + ")";
-  if (slen(pin) > 0) {
-    msg = "registry " + pin + " has no package named " + module + " (required by " + from + ")";
-  }
-  error_msg(msg);
-  var sug: string = dx_suggest(cx, module);
-  if (slen(sug) > 0) {
-    dx_help(sug);
-  }
-  dx_guard_restore();
-  exit_with(1);
-}
-
-// the index of m's package: from its pinned registry, else the first in
-// search order that has it. refresh asks the registry again, once per
-// command and package; a package not in any cached index is asked for too.
-fn dx_index(cx: DxCx*, m: DxMod*, refresh: bool) -> RegIndex* {
-  if (g_dx_refreshed == (StrList*)0) {
-    g_dx_refreshed = sl_new();
-  }
-  var done: bool = sl_has(g_dx_refreshed, m->module);
-  var fresh: bool = (refresh || g_dx_refresh) && !done;
-  if (m->ix != (RegIndex*)0 && !fresh) {
-    return m->ix;
-  }
-  var pin: string = dx_pinned(cx, m->module);
-  var ix: RegIndex* = reg_find(cx->p, m->module, pin, fresh);
-  if (ix->ok && !ix->found && !fresh && !done) {
-    fresh = true;
-    ix = reg_find(cx->p, m->module, pin, true);
-  }
-  if (fresh) {
-    sl_add_uniq(g_dx_refreshed, m->module);
-  }
-  if (!ix->ok) {
-    dx_fail(dx_ix_err(ix));
-  }
-  if (!ix->found && s_contains(ix->err, "--offline")) {
-    dx_fail(ix->err);
-  }
-  if (!ix->found) {
-    dx_fail_missing(cx, m->module, dx_first_from(m), pin);
-  }
-  m->ix = ix;
-  return ix;
-}
-
-fn dx_sort_versions(vs: StrList*) {
-  var a: int64 = 1;
-  while (a < vs->len) {
-    var cur: string = sl_get(vs, a);
-    var j: int64 = a - 1;
-    while (j >= 0 && sv_cmp(sl_get(vs, j), cur) > 0) {
-      sl_set(vs, j + 1, sl_get(vs, j));
-      j = j - 1;
-    }
-    sl_set(vs, j + 1, cur);
-    a = a + 1;
-  }
-}
-
-// the versions in ix, lowest first; yanked ones only with yanked_too.
-fn dx_versions(ix: RegIndex*, yanked_too: bool) -> StrList* {
-  var vs: StrList* = sl_new();
-  var i: int64 = 0;
-  while (i < ix->n) {
-    var rv: RegVersion* = &ix->versions[i];
-    if (sv_is(rv->version) && (yanked_too || !rv->yanked)) {
-      sl_push(vs, rv->version);
-    }
-    i = i + 1;
-  }
-  dx_sort_versions(vs);
-  return vs;
-}
-
-// the index entry of version ("v1.0" finds "v1.0.0"); 0 when absent.
-fn dx_find_version(ix: RegIndex*, version: string) -> RegVersion* {
-  var rv: RegVersion* = reg_version(ix, version);
-  if (rv != (RegVersion*)0) {
-    return rv;
-  }
-  var want: string = sv_canonical(version);
-  if (slen(want) == 0) {
-    return (RegVersion*)0;
-  }
-  var i: int64 = 0;
-  while (i < ix->n) {
-    if (s_eq(sv_canonical(ix->versions[i].version), want)) {
-      return &ix->versions[i];
-    }
-    i = i + 1;
-  }
-  return (RegVersion*)0;
-}
-
-// "sha256:<hex>" for an index entry.
-fn dx_sha(rv: RegVersion*) -> string {
-  var s: string = s_lower(rv->sha);
-  if (s_starts(s, "sha256:")) {
-    return s;
-  }
-  return "sha256:" + s;
-}
-
-fn dx_short_sha(s: string) -> string {
-  if (slen(s) <= 23) {
-    return s;
-  }
-  return s_sub(s, 0, 23) + "...";
-}
-
-fn dx_archive_url(ix: RegIndex*, name: string, version: string) -> string {
-  var base: string = ix->url;
-  while (s_ends(base, "/")) {
-    base = s_sub(base, 0, slen(base) - 1);
-  }
-  return base + "/pkg/" + name + "/" + name + "-" + version + ".tar.gz";
-}
-
-// "available versions: v1.0.0, v1.1.0" for error messages.
-fn dx_available(ix: RegIndex*) -> string {
-  var vs: StrList* = dx_versions(ix, false);
-  var b: string = "registry " + ix->registry + " has no versions of " + ix->name;
-  if (vs->len > 0) {
-    b = "available versions: " + sl_join(vs, ", ");
-  }
-  free(vs);
-  return b;
-}
-
-// number of numeric components written: "v1" 1, "v1.2" 2, "v1.2.3" 3.
-fn dx_version_parts(spec: string) -> int64 {
-  var s: string = spec;
-  if (s_starts(s, "v")) {
-    s = s_from(s, 1);
-  }
-  var cut: int64 = s_find_byte(s, 45);
-  var plus: int64 = s_find_byte(s, 43);
-  if (plus >= 0 && (cut < 0 || plus < cut)) {
-    cut = plus;
-  }
-  if (cut >= 0) {
-    s = s_sub(s, 0, cut);
-  }
-  var parts: StrList* = s_split(s, 46);
-  var n: int64 = parts->len;
-  free(parts);
-  return n;
-}
-
-fn dx_is_partial(spec: string) -> bool {
-  return sv_is(spec) && dx_version_parts(spec) < 3 && s_find_byte(spec, 45) < 0;
-}
-
-// versions matching a partial version ("v1" -> v1.x.y, "v1.2" -> v1.2.y):
-// stable ones, or with pre the pre-releases, which only a full version selects.
-fn dx_matching(vs: StrList*, spec: string, pre: bool) -> StrList* {
-  var want: SemVer = sv_parse(spec);
-  var parts: int64 = dx_version_parts(spec);
-  var found: StrList* = sl_new();
-  var i: int64 = 0;
-  while (i < vs->len) {
-    var v: SemVer = sv_parse(sl_get(vs, i));
-    if (v.ok && v.major == want.major && (parts < 2 || v.minor == want.minor) && (slen(v.pre) > 0) == pre) {
-      sl_push(found, sl_get(vs, i));
-    }
-    i = i + 1;
-  }
-  return found;
-}
-
-// whether a locked version satisfies a spec as written.
-fn dx_spec_matches(spec: string, locked: string) -> bool {
-  if (dx_is_partial(spec)) {
-    var one: StrList* = sl_of(locked);
-    var hits: StrList* = dx_matching(one, spec, false);
-    var ok: bool = hits->len > 0;
-    free(one);
-    free(hits);
-    return ok;
-  }
-  return s_eq(sv_canonical(locked), sv_canonical(spec));
-}
-
-// the newest version in cur's compatibility line (pre-releases only when cur
-// is one), "" when none is newer.
-fn dx_newest_in_line(vs: StrList*, cur: string) -> string {
-  var cv: SemVer = sv_parse(cur);
-  var line: string = sv_line(cur);
-  var best: string = "";
-  var i: int64 = 0;
-  while (i < vs->len) {
-    var t: string = sl_get(vs, i);
-    var v: SemVer = sv_parse(t);
-    if (v.ok && s_eq(sv_line(t), line) && (slen(v.pre) == 0 || slen(cv.pre) > 0)) {
-      if (slen(best) == 0 || sv_cmp(t, best) > 0) {
-        best = t;
-      }
-    }
-    i = i + 1;
-  }
-  if (slen(best) > 0 && sv_cmp(best, cur) > 0) {
-    return best;
-  }
-  return s_empty();
-}
-
-// the newest stable version of any line, "" when there is none.
-fn dx_newest_stable(vs: StrList*) -> string {
-  var best: string = "";
-  var i: int64 = 0;
-  while (i < vs->len) {
-    var t: string = sl_get(vs, i);
-    var v: SemVer = sv_parse(t);
-    if (v.ok && slen(v.pre) == 0 && (slen(best) == 0 || sv_cmp(t, best) > 0)) {
-      best = t;
-    }
-    i = i + 1;
-  }
-  return best;
-}
-
-// versions after `from` up to `to` (inclusive), newest first, space-separated;
-// pre-releases only when `from` is one; in from's line unless cross.
-fn dx_candidates(vs: StrList*, from: string, to: string, cross: bool) -> string {
-  var pre_ok: bool = slen(sv_parse(from).pre) > 0;
-  var picked: StrList* = sl_new();
-  var i: int64 = vs->len - 1;
-  while (i >= 0) {
-    var t: string = sl_get(vs, i);
-    i = i - 1;
-    if (sv_cmp(t, from) <= 0 || sv_cmp(t, to) > 0) {
-      continue;
-    }
-    if (slen(sv_parse(t).pre) > 0 && !pre_ok && !s_eq(t, to)) {
-      continue;
-    }
-    if (!cross && !s_eq(sv_line(t), sv_line(from))) {
-      continue;
-    }
-    sl_push(picked, t);
-  }
-  var joined: string = sl_join(picked, " ");
-  free(picked);
-  return joined;
-}
-
-// the error of for an index entry that is not the locked checksum.
-fn dx_check_sha(module: string, version: string, locked: string, ix: RegIndex*, rv: RegVersion*) {
-  var have: string = dx_sha(rv);
-  if (s_eq(s_lower(locked), have)) {
-    return;
-  }
-  error_msg(module + " " + version + " from registry " + ix->registry + " does not match mbuild.lock\n    mbuild.lock   " + dx_short_sha(locked) + "\n    registry      " + dx_short_sha(have) + " (" + dx_archive_url(ix, module, version) + ")\n  a published version never changes; the registry or the download was tampered with");
-  dx_help("if you trust the new bytes, delete the " + module + " line from mbuild.lock and build again (review the change first)");
-  dx_guard_restore();
-  exit_with(1);
-}
-
-// takes the locked version of m, checked against the index.
-fn dx_take_locked(cx: DxCx*, m: DxMod*, r: DxReq*, li: int64) {
-  var lv: string = sl_get(cx->lock->vers, li);
-  var ix: RegIndex* = dx_index(cx, m, false);
-  var rv: RegVersion* = dx_find_version(ix, lv);
-  if (rv == (RegVersion*)0) {
-    ix = dx_index(cx, m, true);
-    rv = dx_find_version(ix, lv);
-  }
-  if (rv == (RegVersion*)0) {
-    dx_fail_hint(m->module + " " + lv + " (pinned in mbuild.lock) is not in registry " + ix->registry, "run `mbuild update " + m->module + "` to select a version it has");
-  }
-  dx_check_sha(m->module, lv, sl_get(cx->lock->shas, li), ix, rv);
-  if (rv->yanked && dx_once("yanked " + m->module + " " + lv)) {
-    var off: string = "mbuild update " + m->module + " moves off it";
-    if (slen(dx_after_yanked(ix, lv)) == 0) {
-      off = "no later version of line " + sv_line(lv) + " exists";
-      var back: string = dx_before_yanked(ix, lv);
-      if (slen(back) > 0) {
-        off = off + "; `mbuild get " + m->module + "@" + back + "` moves back to " + back;
-      }
-    }
-    warn(m->module + " " + lv + " is yanked in registry " + ix->registry + "; " + off);
-  }
-  r->label = lv;
-}
-
-// `latest`: the newest stable version (in the hint line when one is given),
-// else the newest pre-release; yanked versions never.
-fn dx_pick_latest(cx: DxCx*, m: DxMod*, hint: string) -> string {
-  var ix: RegIndex* = dx_index(cx, m, true);
-  var vs: StrList* = dx_versions(ix, false);
-  if (slen(hint) > 0) {
-    var in_line: StrList* = sl_new();
-    var k: int64 = 0;
-    while (k < vs->len) {
-      if (s_eq(sv_line(sl_get(vs, k)), hint)) {
-        sl_push(in_line, sl_get(vs, k));
-      }
-      k = k + 1;
-    }
-    if (in_line->len > 0) {
-      vs = in_line;
-    }
-  }
-  var best: string = sv_max(vs);
-  free(vs);
-  if (slen(best) == 0) {
-    dx_fail_hint(m->module + " has no version that can be selected in registry " + ix->registry + " (required by " + dx_first_from(m) + ")", dx_available(ix));
-  }
-  return best;
-}
-
-// the first version after a yanked one in its line, "" when none.
-fn dx_after_yanked(ix: RegIndex*, yanked: string) -> string {
-  var vs: StrList* = dx_versions(ix, false);
-  var found: string = "";
-  var i: int64 = 0;
-  while (i < vs->len && slen(found) == 0) {
-    var v: string = sl_get(vs, i);
-    if (sv_cmp(v, yanked) > 0 && s_eq(sv_line(v), sv_line(yanked))) {
-      found = v;
-    }
-    i = i + 1;
-  }
-  free(vs);
-  return found;
-}
-
-// the newest version before a yanked one in its line, "" when none.
-fn dx_before_yanked(ix: RegIndex*, yanked: string) -> string {
-  var vs: StrList* = dx_versions(ix, false);
-  var found: string = "";
-  var i: int64 = 0;
-  while (i < vs->len) {
-    var v: string = sl_get(vs, i);
-    if (sv_cmp(v, yanked) < 0 && s_eq(sv_line(v), sv_line(yanked))) {
-      found = v;
-    }
-    i = i + 1;
-  }
-  free(vs);
-  return found;
-}
-
-// a version requirement: the version itself (a minimum), the newest
-// matching a partial one; a yanked version moves to the next in its line.
-fn dx_pick_version(cx: DxCx*, m: DxMod*, spec: string, from: string) -> string {
-  var label: string = "";
-  var yanked: bool = false;
-  var ix: RegIndex* = (RegIndex*)0;
-  var round: int64 = 0;
-  while (round < 2 && slen(label) == 0) {
-    ix = dx_index(cx, m, round == 1);
-    if (dx_is_partial(spec)) {
-      var vs: StrList* = dx_versions(ix, false);
-      var hits: StrList* = dx_matching(vs, spec, false);
-      label = sv_max(hits);
-      free(vs);
-      free(hits);
-    } else {
-      var rv: RegVersion* = dx_find_version(ix, spec);
-      if (rv != (RegVersion*)0 && !rv->yanked) {
-        label = rv->version;
-      } else if (rv != (RegVersion*)0) {
-        yanked = true;
-        label = dx_after_yanked(ix, rv->version);
-      }
-    }
-    round = round + 1;
-  }
-  if (slen(label) == 0) {
-    if (yanked) {
-      dx_fail_hint(m->module + " " + spec + " is yanked in registry " + ix->registry + " and no later version of line " + sv_line(spec) + " exists (required by " + from + ")", dx_available(ix));
-    }
-    if (dx_is_partial(spec)) {
-      var vs: StrList* = dx_versions(ix, false);
-      var pres: StrList* = dx_matching(vs, spec, true);
-      var shown: string = sl_join(pres, ", ");
-      var newest: string = sv_max(pres);
-      free(vs);
-      free(pres);
-      if (slen(newest) > 0) {
-        dx_fail_hint(m->module + " has no stable version " + spec + " (required by " + from + "); its pre-releases: " + shown, "a pre-release is selected only by its full version, e.g. " + m->module + "@" + newest);
-      }
-    }
-    dx_fail_hint(m->module + " has no version " + spec + " (required by " + from + ")", dx_available(ix));
-  }
-  if (yanked && dx_once("yanked " + m->module + " " + spec)) {
-    warn(m->module + " " + spec + " is yanked in registry " + ix->registry + "; using " + label);
-  }
-  return label;
-}
-
-// resolves one requirement to a version, the lock first.
-fn dx_resolve_req(cx: DxCx*, m: DxMod*, r: DxReq*) {
-  var spec: string = r->spec;
-  if (!s_eq(spec, "latest") && !sv_is(spec)) {
-    var who: string = "";
-    if (!r->root) {
-      who = " (required by " + r->from + ")";
-    }
-    dx_fail(m->module + " = " + toml_quote(spec) + ": registry packages have versions only (v1.2.0, v1, latest)" + who);
-  }
-  var li: int64 = -1;
-  if (!sl_has(cx->unpin, m->module)) {
-    li = sl_index(cx->lock->mods, m->module);
-  }
-  var d: DepSpec* = man_dep_find(cx->p->man, m->module);
-  if (li >= 0 && d != (DepSpec*)0 && slen(d->registry) > 0 && !s_eq(d->registry, sl_get(cx->lock->regs, li))) {
-    li = -1;
-  }
-  if (s_eq(spec, "latest")) {
-    if (li >= 0) {
-      dx_take_locked(cx, m, r, li);
-      return;
-    }
-    r->fresh = true;
-    r->label = dx_pick_latest(cx, m, dx_hint_line(cx, m->module));
-    return;
-  }
-  if (li >= 0 && sv_is(sl_get(cx->lock->vers, li)) && dx_spec_matches(spec, sl_get(cx->lock->vers, li))) {
-    dx_take_locked(cx, m, r, li);
-    return;
-  }
-  r->label = dx_pick_version(cx, m, spec, r->from);
-}
-
-// the graph walk and selection
-
-fn dx_hint_line(cx: DxCx*, module: string) -> string {
-  var i: int64 = 0;
-  while (i < cx->hints->len) {
-    var h: string = sl_get(cx->hints, i);
-    if (s_starts(h, module + " ")) {
-      return s_from(h, slen(module) + 1);
-    }
-    i = i + 1;
-  }
-  return s_empty();
-}
-
-fn dx_req_new(module: string, spec: string, from: string, root: bool) -> DxReq* {
-  var r: DxReq* = new DxReq;
-  r->module = module;
-  r->spec = spec;
-  r->from = from;
-  r->root = root;
-  r->label = s_empty();
-  r->fresh = false;
-  return r;
-}
-
-fn dx_enqueue(cx: DxCx*, m: Manifest*, from: string, root: bool) {
-  if (!root && m->nreplaces > 0) {
-    verbose(from + ": ignoring [replace] (only the project's own replacements apply)");
-  }
+fn dx_need_add(cx: DxCx*, m: Manifest*, from: string, names: StrList*, specs: StrList*, froms: StrList*) {
   var i: int64 = 0;
   while (i < m->ndeps) {
     var d: DepSpec* = man_dep(m, i);
-    if (slen(d->path) > 0) {
-      if (!root && !s_starts(from, "path package")) {
-        verbose(from + ": ignoring path dependency '" + d->key + "' (path dependencies only apply to local packages)");
-      }
-    } else {
-      drq_push(cx->queue, dx_req_new(d->key, d->version, from, root));
-    }
     i = i + 1;
+    if (dx_from_registry(cx, d)) {
+      sl_push(names, d->key);
+      sl_push(specs, d->version);
+      sl_push(froms, from);
+    }
   }
 }
 
-// the manifest of one visited version, from the registry.
-fn dx_node_manifest(cx: DxCx*, m: DxMod*, version: string) -> Manifest* {
-  var nm: Manifest* = reg_manifest(cx->p, dx_index(cx, m, false), version);
-  if (nm == (Manifest*)0) {
-    dx_fail(reg_error());
+// the least version spec accepts: the one mettle.package (cur) requires when
+// spec accepts it, else the newest the registry has
+fn dx_spec_min(cx: DxCx*, name: string, spec: string, cur: StrList*) -> string {
+  var n: int64 = mp_spec_parts(spec);
+  if (n == 3) {
+    return mp_bare(spec);
   }
-  return nm;
+  if (n == 0 && !s_eq(spec, "latest")) {
+    dx_fail(name + ": `" + spec + "` is not a version (v1.2.3, v1.2, v1 or latest)");
+  }
+  var have: string = mp_req_version(cur, name);
+  if (slen(have) > 0 && mp_spec_accepts(spec, have)) {
+    return have;
+  }
+  var info: MpInfo* = mp_info(cx->p, name);
+  if (!info->ok) {
+    dx_fail(info->err);
+  }
+  if (!info->found) {
+    dx_fail_hint("the registry has no package named " + name, "look for it with `mbuild search " + name + "`");
+  }
+  var v: string = mp_newest(info, spec);
+  if (slen(v) == 0) {
+    dx_fail(name + ": the registry has no version " + spec + " accepts (it has " + sl_join(info->vers, ", ") + ")");
+  }
+  return v;
 }
 
-// records a resolved version of m (once) and queues its requirements.
-fn dx_visit(cx: DxCx*, m: DxMod*, r: DxReq*) {
-  if (sl_index(m->labels, r->label) >= 0) {
-    return;
-  }
-  sl_push(m->labels, r->label);
-  var nm: Manifest* = dx_node_manifest(cx, m, r->label);
-  dma_push(m->mans, nm);
-  dx_enqueue(cx, nm, m->module + " " + r->label, false);
+fn dx_major(version: string) -> int64 {
+  return sv_parse(version).major;
 }
 
-fn dx_walk_once(cx: DxCx*) {
-  cx->mods = dmo_new();
-  cx->queue = drq_new();
-  var k: int64 = 0;
-  while (k < cx->rpaths->len) {
-    cx->rpaths->items[k]->reqs = drq_new();
-    k = k + 1;
-  }
-  dx_enqueue(cx, cx->p->man, "mbuild.mettle", true);
+// the registry packages the root and its path packages require: "name 1.2.0", sorted
+fn dx_requires(cx: DxCx*) -> StrList* {
+  var p: Project* = cx->p;
+  var names: StrList* = sl_new();
+  var specs: StrList* = sl_new();
+  var froms: StrList* = sl_new();
+  dx_need_add(cx, p->man, "mbuild.mettle", names, specs, froms);
   var i: int64 = 0;
   while (i < cx->paths->len) {
     var pp: DxPath* = dx_path_at(cx, i);
+    i = i + 1;
     if (pp->man != (Manifest*)0) {
-      dx_enqueue(cx, pp->man, "path package " + pp->key, false);
-    }
-    i = i + 1;
-  }
-  i = 0;
-  while (i < cx->rpaths->len) {
-    var rp: DxRPath* = cx->rpaths->items[i];
-    if (rp->man != (Manifest*)0) {
-      dx_enqueue(cx, rp->man, rp->module + " (replaced)", false);
-    }
-    i = i + 1;
-  }
-  var qi: int64 = 0;
-  while (qi < cx->queue->len) {
-    var r: DxReq* = dx_req_at(cx->queue, qi);
-    qi = qi + 1;
-    if (dx_is_self(cx->p, r->module)) {
-      var via: string = dx_chain(cx, r->from) + " -> " + r->module;
-      dx_fail_self(r->module, via);
-    }
-    if (dx_is_local_module(cx, r->module)) {
-      var lp: DxRPath* = dx_rpath_find(cx, r->module);
-      if (lp != (DxRPath*)0) {
-        drq_push(lp->reqs, r);
-      }
-      continue;
-    }
-    var m: DxMod* = dx_mod_get(cx, r->module);
-    var rep: ReplaceSpec* = man_replace_find(cx->p->man, r->module);
-    if (rep != (ReplaceSpec*)0 && slen(rep->path) == 0) {
-      m->rep = rep;
-    }
-    drq_push(m->reqs, r);
-    if (m->rep != (ReplaceSpec*)0 && slen(m->rep->version) > 0) {
-      // selected exactly as replaced: the requirement itself is not resolved.
-      if (m->rep_req == (DxReq*)0) {
-        var src: string = "mbuild.mettle";
-        if (m->rep->local) {
-          src = "mbuild.local.mettle";
-        }
-        var rr: DxReq* = dx_req_new(m->module, m->rep->version, src, true);
-        m->rep_req = rr;
-        dx_resolve_req(cx, m, rr);
-        dx_visit(cx, m, rr);
-      }
-      continue;
-    }
-    dx_resolve_req(cx, m, r);
-    dx_visit(cx, m, r);
-  }
-}
-
-// a requirement counts when its requirer is in the build: the root, a path
-// package, a replacement, or the selected version of a package.
-fn dx_live(cx: DxCx*, r: DxReq*) -> bool {
-  if (r->root || s_starts(r->from, "path package ")) {
-    return true;
-  }
-  var sp: int64 = s_find_byte(r->from, 32);
-  if (sp < 0) {
-    return true;
-  }
-  var owner: DxMod* = dx_mod_find(cx, s_sub(r->from, 0, sp));
-  if (owner == (DxMod*)0) {
-    return true;
-  }
-  if (owner->sel < 0) {
-    return false;
-  }
-  return s_eq(sl_get(owner->labels, owner->sel), s_from(r->from, sp + 1));
-}
-
-// the selected index for m from its live requirements, -1 when none is live.
-fn dx_pick(cx: DxCx*, m: DxMod*) -> int64 {
-  var any: bool = false;
-  var best: string = "";
-  var i: int64 = 0;
-  while (i < m->reqs->len) {
-    var r: DxReq* = dx_req_at(m->reqs, i);
-    i = i + 1;
-    if (!dx_live(cx, r)) {
-      continue;
-    }
-    any = true;
-    if (slen(best) == 0 || sv_cmp(r->label, best) > 0) {
-      best = r->label;
+      dx_need_add(cx, pp->man, "path package " + pp->key, names, specs, froms);
     }
   }
-  if (!any) {
-    return -1;
-  }
-  if (m->rep_req != (DxReq*)0) {
-    return sl_index(m->labels, m->rep_req->label);
-  }
-  return sl_index(m->labels, best);
-}
-
-// selection to a fixed point: a package whose selected version changes can
-// drop or bring back the requirements of the versions it no longer selects.
-fn dx_select_all(cx: DxCx*) {
-  var i: int64 = 0;
-  while (i < cx->mods->len) {
-    dx_mod_at(cx, i)->sel = -1;
-    i = i + 1;
-  }
-  var round: int64 = 0;
-  var moved: bool = true;
-  while (moved && round < 10) {
-    moved = false;
-    i = 0;
-    while (i < cx->mods->len) {
-      var m: DxMod* = dx_mod_at(cx, i);
-      var s: int64 = dx_pick(cx, m);
-      if (s != m->sel) {
-        m->sel = s;
-        moved = true;
-      }
-      i = i + 1;
-    }
-    round = round + 1;
-  }
-}
-
-// `latest` stated by the root and resolved now: when the package's other
-// live requirements all name one line, take the newest version in that line
-// instead (so `latest` never makes a conflict). true when a hint was added.
-fn dx_latest_hints(cx: DxCx*) -> bool {
-  var added: bool = false;
-  var i: int64 = 0;
-  while (i < cx->mods->len) {
-    var m: DxMod* = dx_mod_at(cx, i);
-    i = i + 1;
-    var lat: DxReq* = (DxReq*)0;
-    var other: string = "";
-    var mixed: bool = false;
-    var k: int64 = 0;
-    while (k < m->reqs->len) {
-      var r: DxReq* = dx_req_at(m->reqs, k);
-      k = k + 1;
-      if (!dx_live(cx, r)) {
-        continue;
-      }
-      if (r->root && r->fresh && s_eq(r->spec, "latest")) {
-        lat = r;
-      } else if (sv_is(r->label)) {
-        var ln: string = sv_line(r->label);
-        if (slen(other) == 0) {
-          other = ln;
-        } else if (!s_eq(other, ln)) {
-          mixed = true;
-        }
-      }
-    }
-    if (lat == (DxReq*)0 || slen(other) == 0 || mixed || !sv_is(lat->label) || s_eq(sv_line(lat->label), other)) {
-      continue;
-    }
-    if (slen(dx_hint_line(cx, m->module)) == 0) {
-      sl_push(cx->hints, m->module + " " + other);
-      added = true;
-    }
-  }
-  return added;
-}
-
-fn dx_walk(cx: DxCx*) {
-  var round: int64 = 0;
-  while (true) {
-    dx_walk_once(cx);
-    dx_select_all(cx);
-    round = round + 1;
-    if (round >= 3 || !dx_latest_hints(cx)) {
-      break;
-    }
-  }
-}
-
-// "mbuild.mettle -> old v1.0.0" for a requirement's `from`: each requiring
-// node followed back through the first requirement that introduced its
-// version.
-fn dx_chain(cx: DxCx*, from: string) -> string {
-  var parts: StrList* = sl_of(from);
-  var cur: string = from;
-  var hops: int64 = 0;
-  while (hops < 32) {
-    hops = hops + 1;
-    if (s_eq(cur, "mbuild.mettle") || s_eq(cur, "mbuild.local.mettle")) {
-      break;
-    }
-    if (s_starts(cur, "path package ") || s_ends(cur, " (replaced)")) {
-      sl_push(parts, "mbuild.mettle");
-      break;
-    }
-    var sp: int64 = s_find_byte(cur, 32);
-    if (sp < 0) {
-      break;
-    }
-    var m: DxMod* = dx_mod_find(cx, s_sub(cur, 0, sp));
-    if (m == (DxMod*)0) {
-      break;
-    }
-    var ver: string = s_from(cur, sp + 1);
-    var via: DxReq* = (DxReq*)0;
-    if (m->rep_req != (DxReq*)0 && s_eq(m->rep_req->label, ver)) {
-      via = m->rep_req;
-    }
-    var i: int64 = 0;
-    while (i < m->reqs->len && via == (DxReq*)0) {
-      if (s_eq(dx_req_at(m->reqs, i)->label, ver)) {
-        via = dx_req_at(m->reqs, i);
-      }
-      i = i + 1;
-    }
-    if (via == (DxReq*)0 || sl_has(parts, via->from)) {
-      break;
-    }
-    sl_push(parts, via->from);
-    cur = via->from;
-  }
-  var b: Buf* = buf_new();
-  var j: int64 = parts->len - 1;
-  while (j >= 0) {
-    buf_add(b, sl_get(parts, j));
-    if (j > 0) {
-      buf_add(b, " -> ");
-    }
-    j = j - 1;
-  }
-  free(parts);
-  return buf_take(b);
-}
-
-fn dx_live_reqs(cx: DxCx*, m: DxMod*) -> DxReqs* {
-  var l: DxReqs* = drq_new();
-  var i: int64 = 0;
-  while (i < m->reqs->len) {
-    if (dx_live(cx, dx_req_at(m->reqs, i))) {
-      drq_push(l, dx_req_at(m->reqs, i));
-    }
-    i = i + 1;
-  }
-  return l;
-}
-
-// insertion sort of "version<TAB>text" entries by version, then text.
-fn dx_sort_by_version(l: StrList*) {
-  var a: int64 = 1;
-  while (a < l->len) {
-    var cur: string = sl_get(l, a);
-    var j: int64 = a - 1;
-    while (j >= 0 && dx_vt_cmp(sl_get(l, j), cur) > 0) {
-      sl_set(l, j + 1, sl_get(l, j));
-      j = j - 1;
-    }
-    sl_set(l, j + 1, cur);
-    a = a + 1;
-  }
-}
-
-fn dx_vt_cmp(x: string, y: string) -> int32 {
-  var tx: int64 = s_find_byte(x, 9);
-  var ty: int64 = s_find_byte(y, 9);
-  var c: int32 = sv_cmp(s_sub(x, 0, tx), s_sub(y, 0, ty));
-  if (c != 0) {
-    return c;
-  }
-  return s_cmp(x, y);
-}
-
-// for a requirer "R V" on a losing line: R's newest version after V (at most
-// 20 manifests read) that requires the package in the winning line.
-fn dx_upgrade_help(cx: DxCx*, module: string, from: string, win: string) -> string {
-  var sp: int64 = s_find_byte(from, 32);
-  if (sp < 0) {
-    return s_empty();
-  }
-  var rm: DxMod* = dx_mod_find(cx, s_sub(from, 0, sp));
-  var ver: string = s_from(from, sp + 1);
-  if (rm == (DxMod*)0 || !sv_is(ver)) {
-    return s_empty();
-  }
-  var ix: RegIndex* = dx_index(cx, rm, false);
-  var vs: StrList* = dx_versions(ix, false);
-  var found: string = "";
-  var looked: int64 = 0;
-  var i: int64 = vs->len - 1;
-  while (i >= 0 && looked < 20 && slen(found) == 0) {
-    var t: string = sl_get(vs, i);
-    i = i - 1;
-    if (sv_cmp(t, ver) <= 0) {
-      break;
-    }
-    looked = looked + 1;
-    var nm: Manifest* = reg_manifest(cx->p, ix, t);
-    if (nm == (Manifest*)0) {
-      continue;
-    }
-    var d: DepSpec* = man_dep_find(nm, module);
-    if (d != (DepSpec*)0 && slen(d->path) == 0 && sv_is(d->version) && s_eq(sv_line(d->version), win)) {
-      found = rm->module + " " + t + " requires " + module + " " + d->version + ": run `mbuild get " + rm->module + "@" + t + "`";
-    }
-  }
-  free(vs);
-  return found;
-}
-
-fn dx_conflict_lines(cx: DxCx*, m: DxMod*, vers: DxReqs*) {
-  var rows: StrList* = sl_new();
-  var highest: string = "";
-  var i: int64 = 0;
-  while (i < vers->len) {
-    var r: DxReq* = dx_req_at(vers, i);
-    if (slen(highest) == 0 || sv_cmp(r->label, highest) > 0) {
-      highest = r->label;
-    }
-    sl_add_uniq(rows, r->label + "\t" + r->label + " (line " + sv_line(r->label) + ") by " + dx_chain(cx, r->from));
-    i = i + 1;
-  }
-  dx_sort_by_version(rows);
-  var shown: StrList* = sl_new();
-  i = 0;
-  while (i < rows->len) {
-    var row: string = sl_get(rows, i);
-    sl_push(shown, s_from(row, s_find_byte(row, 9) + 1));
-    i = i + 1;
-  }
-  var win: string = sv_line(highest);
-  error_msg(m->module + " is required at incompatible versions:\n    " + sl_join(shown, "\n    ") + "\n  a program holds one version of a package: two lines would declare the same exported names twice");
+  var cur: StrList* = mp_requires(p->root);
+  var out: StrList* = sl_new();
   var done: StrList* = sl_new();
   i = 0;
-  while (i < vers->len) {
-    var r2: DxReq* = dx_req_at(vers, i);
+  while (i < names->len) {
+    var name: string = sl_get(names, i);
     i = i + 1;
-    if (r2->root || s_eq(sv_line(r2->label), win) || sl_has(done, r2->from)) {
+    if (sl_has(done, name)) {
       continue;
     }
-    sl_push(done, r2->from);
-    var h: string = dx_upgrade_help(cx, m->module, r2->from, win);
-    if (slen(h) > 0) {
-      dx_help(h);
+    sl_push(done, name);
+    var rs: ReplaceSpec* = man_replace_find(p->man, name);
+    if (rs != (ReplaceSpec*)0 && slen(rs->path) == 0 && sv_is(rs->version)) {
+      sl_push(out, name + " " + mp_bare(rs->version));
+      continue;
     }
+    var want: string = s_empty();
+    var who: string = s_empty();
+    var k: int64 = i - 1;
+    while (k < names->len) {
+      if (s_eq(sl_get(names, k), name)) {
+        var v: string = dx_spec_min(cx, name, sl_get(specs, k), cur);
+        if (slen(want) == 0) {
+          want = v;
+          who = sl_get(froms, k);
+        } else if (dx_major(v) != dx_major(want)) {
+          dx_fail(
+            name + ": " + who + " requires " + want + " and " + sl_get(froms, k) + " requires " + v
+              + ", and a program holds one major version of a package"
+          );
+        } else if (sv_cmp(v, want) > 0) {
+          want = v;
+          who = sl_get(froms, k);
+        }
+      }
+      k = k + 1;
+    }
+    var have: string = mp_req_version(cur, name);
+    var exact: string = s_empty();
+    if (g_dx_raise != (StrList*)0) {
+      exact = mp_req_version(g_dx_raise, name);
+    }
+    if (slen(exact) > 0) {
+      want = exact;
+    } else if (slen(have) > 0 && dx_major(have) == dx_major(want) && sv_cmp(have, want) > 0) {
+      want = have;
+    }
+    sl_push(out, name + " " + want);
   }
-  dx_help("or choose one version for the whole build in mbuild.mettle (you take responsibility for the others):");
-  err_line("          mb_replace_version(\"" + m->module + "\", \"" + highest + "\");");
-  free(rows);
-  free(shown);
+  free(names);
+  free(specs);
+  free(froms);
   free(done);
-  dx_guard_restore();
-  exit_with(1);
+  free(cur);
+  sl_sort(out);
+  return out;
 }
 
-// checks the selection of m against its live requirements.
-fn dx_check_select(cx: DxCx*, m: DxMod*) {
-  var live: DxReqs* = dx_live_reqs(cx, m);
+fn dx_same(a: StrList*, b: StrList*) -> bool {
+  if (a->len != b->len) {
+    return false;
+  }
   var i: int64 = 0;
-  if (m->rep_req != (DxReq*)0) {
-    var chosen: string = sl_get(m->labels, m->sel);
-    while (i < live->len) {
-      var lr: DxReq* = dx_req_at(live, i);
-      verbose(m->module + " is replaced (" + chosen + "); ignoring " + dx_chain(cx, lr->from) + " requires " + lr->spec);
-      i = i + 1;
-    }
-    free(live);
-    return;
-  }
-  var lines: StrList* = sl_new();
-  while (i < live->len) {
-    sl_add_uniq(lines, sv_line(dx_req_at(live, i)->label));
-    i = i + 1;
-  }
-  if (lines->len > 1) {
-    dx_conflict_lines(cx, m, live);
-  }
-  free(lines);
-  free(live);
-}
-
-fn dx_sort_mods(cx: DxCx*) {
-  var l: DxMods* = cx->mods;
-  var a: int64 = 1;
-  while (a < l->len) {
-    var cur: DxMod* = l->items[a];
-    var j: int64 = a - 1;
-    while (j >= 0 && s_cmp(l->items[j]->module, cur->module) > 0) {
-      l->items[j + 1] = l->items[j];
-      j = j - 1;
-    }
-    l->items[j + 1] = cur;
-    a = a + 1;
-  }
-}
-
-// package directories, mettle.deps, the DepState
-
-// the .mbuild-pkg line.
-fn dx_marker_line(name: string, version: string, sha: string, registry: string) -> string {
-  return name + " " + version + " " + sha + " " + registry;
-}
-
-fn dx_has_marker(dest: string, marker: string) -> bool {
-  return !sys_is_link(dest) && s_eq(s_trim(reg_marker(dest)), marker);
-}
-
-// extracts the selected version of a package into .mbuild/deps/<name>
-// unless its marker already names it.
-fn dx_materialise(cx: DxCx*, ix: RegIndex*, rv: RegVersion*) {
-  var name: string = ix->name;
-  var dest: string = dx_deps_dir(cx->p) + "/" + name;
-  var marker: string = dx_marker_line(name, rv->version, dx_sha(rv), ix->registry);
-  if (sys_is_link(dest)) {
-    // it was a local replacement: the link goes, its target stays.
-    verbose("removing the link " + dest);
-    sys_remove_link(dest);
-  }
-  var force: bool = cx->p->opts->force && !dx_set_has(g_dx_forced, dest);
-  if (dx_has_marker(dest, marker) && !force) {
-    return;
-  }
-  if (force) {
-    // --force: extract again, restoring edited or deleted files.
-    g_dx_forced = g_dx_forced + dest + "\n";
-  }
-  var archive: string = reg_fetch(cx->p, ix, rv->version);
-  if (slen(archive) == 0) {
-    dx_fail(reg_error());
-  }
-  if (fs_exists(dest)) {
-    sys_remove_tree(dest);
-  }
-  fs_mkdirs(dx_deps_dir(cx->p));
-  verbose("extracting " + name + " " + rv->version + " into " + dest);
-  var e: string = reg_extract(archive, rv->sha, dest, marker);
-  if (slen(e) > 0) {
-    dx_fail(e);
-  }
-}
-
-// links .mbuild/deps/<name> to target (an absolute directory).
-fn dx_link(dest: string, target: string) {
-  if (!sys_is_link(dest) && fs_exists(dest)) {
-    verbose("removing " + dest + " (now a link to " + target + ")");
-    sys_remove_tree(dest);
-  }
-  fs_mkdirs(p_dir(dest));
-  verbose("link " + dest + " -> " + target);
-  if (!sys_make_link(target, dest)) {
-    dx_fail("cannot make the link " + dest + " -> " + target);
-  }
-}
-
-fn dx_make_links(cx: DxCx*) {
-  var i: int64 = 0;
-  while (i < cx->rpaths->len) {
-    var rp: DxRPath* = cx->rpaths->items[i];
-    dx_link(dx_deps_dir(cx->p) + "/" + rp->module, rp->dir);
-    i = i + 1;
-  }
-}
-
-fn dx_links_present(cx: DxCx*) -> bool {
-  var i: int64 = 0;
-  while (i < cx->rpaths->len) {
-    if (!sys_is_link(dx_deps_dir(cx->p) + "/" + cx->rpaths->items[i]->module)) {
+  while (i < a->len) {
+    if (!s_eq(sl_get(a, i), sl_get(b, i))) {
       return false;
     }
     i = i + 1;
@@ -2054,38 +682,331 @@ fn dx_links_present(cx: DxCx*) -> bool {
   return true;
 }
 
-// removes package directories (with a .mbuild-pkg) no longer selected, and
-// links no longer wanted. never enters a link.
-fn dx_prune(cx: DxCx*, selected: StrList*) {
-  var root: string = dx_deps_dir(cx->p);
-  var files: StrList* = sl_new();
-  var dirs: StrList* = sl_new();
-  if (!sys_list_dir(root, files, dirs)) {
-    free(files);
-    free(dirs);
+fn dx_dirs_missing(p: Project*, lock: MpLock*) -> bool {
+  var i: int64 = 0;
+  while (i < lock->names->len) {
+    if (!fs_is_dir(p->root + "/.mettle/packages/" + sl_get(lock->names, i) + "-" + sl_get(lock->vers, i))) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+// drops the lines of mbuild's block in dir/mettle.deps that name one of
+// names: mettle pkg refuses to install a package another line maps
+fn dx_unblock(dir: string, names: StrList*) {
+  var file: string = dir + "/mettle.deps";
+  var r: FsRead = fs_read(file);
+  if (!r.ok) {
     return;
   }
-  var names: StrList* = sl_copy(dirs);
-  sl_extend(names, files);
+  var lines: StrList* = s_lines(r.data);
+  var kept: StrList* = sl_new();
+  var inside: bool = false;
   var i: int64 = 0;
-  while (i < names->len) {
-    var name: string = sl_get(names, i);
-    var dir: string = root + "/" + name;
-    var is_dir: bool = i < dirs->len;
+  while (i < lines->len) {
+    var l: string = sl_get(lines, i);
+    var t: string = s_trim(l);
     i = i + 1;
-    if (sys_is_link(dir)) {
-      if (dx_rpath_find(cx, name) == (DxRPath*)0) {
-        verbose("removing the link " + dir);
-        sys_remove_link(dir);
+    if (s_starts(t, "# >>> mbuild")) {
+      inside = true;
+    } else if (s_starts(t, "# <<< mbuild")) {
+      inside = false;
+    } else if (inside) {
+      var eq: int64 = s_find_byte(t, 61);
+      if (eq > 0 && sl_has(names, s_trim(s_sub(t, 0, eq)))) {
+        continue;
       }
-    } else if (is_dir && !sl_has(selected, name) && fs_is_file(dir + "/.mbuild-pkg")) {
-      verbose("removing unused package " + dir);
-      sys_remove_tree(dir);
+    }
+    sl_push(kept, l);
+  }
+  var text: string = sl_join(kept, "\n");
+  if (s_ends(r.data, "\n")) {
+    text = text + "\n";
+  }
+  fs_write_if_changed(file, text);
+  free(lines);
+  free(kept);
+}
+
+// writes mettle.package from reqs and runs `mettle pkg install` when it
+// changed, mettle.lock does not match or a package directory is missing
+fn dx_install(cx: DxCx*, reqs: StrList*, force: bool) {
+  var p: Project* = cx->p;
+  var file: string = p->root + "/mettle.package";
+  var cur: FsRead = fs_read(file);
+  if (reqs->len == 0 && !cur.ok) {
+    return;
+  }
+  var text: string = mp_package_text(p->man, reqs);
+  var changed: bool = !cur.ok || !s_eq(cur.data, text);
+  if (changed && p->opts->locked) {
+    dx_fail_hint(
+      "mettle.package does not match mbuild.mettle, and --locked forbids changing it",
+      "run the command without --locked and commit mettle.package and mettle.lock"
+    );
+  }
+  var lock: MpLock* = mp_lock_read(p->root);
+  var need: bool = force || changed || !lock->present || !dx_same(lock->roots, reqs) || dx_dirs_missing(p, lock);
+  free(lock);
+  if (!need) {
+    return;
+  }
+  if (changed && !fs_write(file, text)) {
+    dx_fail("cannot write " + file);
+  }
+  var names: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < reqs->len) {
+    var rq: string = sl_get(reqs, i);
+    sl_push(names, s_sub(rq, 0, s_find_byte(rq, 32)));
+    i = i + 1;
+  }
+  dx_unblock(p->root, names);
+  free(names);
+  var args: StrList* = sl_of("install");
+  if (p->opts->locked) {
+    sl_push(args, "--frozen");
+  }
+  var r: Captured = mp_run(p, p->root, args);
+  free(args);
+  var lines: StrList* = s_lines(r.out);
+  i = 0;
+  while (i < lines->len) {
+    var l: string = s_trim(sl_get(lines, i));
+    i = i + 1;
+    if (s_starts(l, "installed ")) {
+      status("Installed", s_from(l, 10));
+    } else if (s_starts(l, "removed ")) {
+      verbose("mettle pkg removed " + s_from(l, 8));
+    } else if (r.code == 0 && slen(l) > 0) {
+      note(l);
+    }
+  }
+  free(lines);
+  if (r.code != 0) {
+    dx_fail("mettle pkg install: " + s_trim(r.out));
+  }
+}
+
+// .mbuild/deps/NAME links to every package of the build, so that `-I
+// .mbuild/deps/NAME/...` holds across versions; other entries go
+fn dx_links(cx: DxCx*) {
+  var root: string = dx_deps_dir(cx->p);
+  var names: StrList* = sl_new();
+  var targets: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < cx->rpaths->len) {
+    sl_push(names, cx->rpaths->items[i]->module);
+    sl_push(targets, cx->rpaths->items[i]->dir);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < cx->pick_names->len) {
+    var n: string = sl_get(cx->pick_names, i);
+    i = i + 1;
+    if (!sl_has(names, n)) {
+      sl_push(names, n);
+      sl_push(targets, dx_pick_dir(cx, n));
+    }
+  }
+  var files: StrList* = sl_new();
+  var dirs: StrList* = sl_new();
+  if (sys_list_dir(root, files, dirs)) {
+    sl_extend(dirs, files);
+    i = 0;
+    while (i < dirs->len) {
+      var e: string = sl_get(dirs, i);
+      var path: string = root + "/" + e;
+      i = i + 1;
+      if (sl_has(names, e)) {
+        continue;
+      }
+      if (sys_is_link(path)) {
+        verbose("removing the link " + path);
+        sys_remove_link(path);
+      } else if (fs_is_file(path + "/.mbuild-pkg")) {
+        verbose("removing " + path + " (mettle pkg installs packages now)");
+        sys_remove_tree(path);
+      }
+    }
+  }
+  free(files);
+  free(dirs);
+  i = 0;
+  while (i < names->len) {
+    var dest: string = root + "/" + sl_get(names, i);
+    var target: string = sl_get(targets, i);
+    i = i + 1;
+    if (sys_is_link(dest) && s_eq(sys_realpath(dest), sys_realpath(target))) {
+      continue;
+    }
+    if (!sys_is_link(dest) && fs_exists(dest)) {
+      sys_remove_tree(dest);
+    }
+    fs_mkdirs(root);
+    verbose("link " + dest + " -> " + target);
+    if (!sys_make_link(target, dest)) {
+      dx_fail("cannot make the link " + dest + " -> " + target);
     }
   }
   free(names);
-  free(files);
-  free(dirs);
+  free(targets);
+}
+
+// what one package's mettle.deps block publishes to its own files
+struct DxBlock {
+  cx: DxCx*;
+  dir: string;          // the package directory (the file goes here)
+  man: Manifest*;       // its manifest, 0 when it has none
+  is_root: bool;        // the root: also `mbuild=`, with warnings
+  local: bool;          // root or a path package: path dependencies apply
+  dep_includes: StrList*;  // for the root: the dependencies' -I directories
+}
+
+// the DepState for the installed registry packages, the path packages and
+// the path replacements; writes the mettle.deps blocks of the root, every
+// path package and every path replacement
+fn dx_finish(cx: DxCx*) -> DepState* {
+  var p: Project* = cx->p;
+  var ds: DepState* = depstate_empty(dx_deps_dir(p));
+  var reg: string = reg_pick(p);
+  var i: int64 = 0;
+  while (i < cx->pick_names->len) {
+    var name: string = sl_get(cx->pick_names, i);
+    var ver: string = sl_get(cx->pick_vers, i);
+    var sha: string = sl_get(cx->pick_shas, i);
+    i = i + 1;
+    if (dx_rpath_find(cx, name) != (DxRPath*)0) {
+      continue;
+    }
+    var dm: DepModule;
+    dm.module = name;
+    dm.version = sv_canonical(ver);
+    dm.dir = dx_pick_dir(cx, name);
+    dm.is_path = false;
+    dm.man = dx_local_manifest(p, dm.dir, name);
+    if (dm.man != (Manifest*)0) {
+      // mettle pkg maps a registry package at its root, where publish put the import root
+      dm.man->import_root = s_empty();
+    }
+    dm.replaced = dx_replaced_kind(man_replace_find(p->man, name));
+    dm.checksum = "sha256:" + sha;
+    dm.registry = reg;
+    depstate_add(ds, dm);
+  }
+  i = 0;
+  while (i < cx->rpaths->len) {
+    var rp: DxRPath* = cx->rpaths->items[i];
+    var rm: DepModule;
+    rm.module = rp->module;
+    rm.version = s_empty();
+    rm.dir = rp->dir;
+    rm.is_path = false;
+    rm.man = rp->man;
+    rm.replaced = "path";
+    rm.checksum = s_empty();
+    rm.registry = s_empty();
+    depstate_add(ds, rm);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < cx->paths->len) {
+    var pp: DxPath* = dx_path_at(cx, i);
+    var pm: DepModule;
+    pm.module = pp->key;
+    pm.version = s_empty();
+    pm.dir = pp->dir;
+    pm.is_path = true;
+    pm.man = pp->man;
+    pm.replaced = s_empty();
+    pm.checksum = s_empty();
+    pm.registry = s_empty();
+    depstate_add(ds, pm);
+    i = i + 1;
+  }
+  i = 0;
+  while (i < ds->n) {
+    var incs: StrList* = man_include_dirs(ds->mods[i].man, ds->mods[i].dir);
+    sl_extend_uniq(ds->includes, incs);
+    free(incs);
+    i = i + 1;
+  }
+  var bl: DxBlock* = new DxBlock;
+  bl->cx = cx;
+  bl->dir = p->root;
+  bl->man = p->man;
+  bl->is_root = true;
+  bl->local = true;
+  bl->dep_includes = ds->includes;
+  dx_block_write(bl);
+  bl->is_root = false;
+  bl->dep_includes = (StrList*)0;
+  i = 0;
+  while (i < cx->paths->len) {
+    var lp: DxPath* = dx_path_at(cx, i);
+    if (!s_eq(lp->dir, p->root)) {
+      bl->dir = lp->dir;
+      bl->man = lp->man;
+      dx_block_write(bl);
+    }
+    i = i + 1;
+  }
+  bl->local = false;
+  i = 0;
+  while (i < cx->rpaths->len) {
+    var xp: DxRPath* = cx->rpaths->items[i];
+    if (!s_eq(xp->dir, p->root)) {
+      bl->dir = xp->dir;
+      bl->man = xp->man;
+      dx_block_write(bl);
+    }
+    i = i + 1;
+  }
+  free(bl);
+  if (!g_dx_md_checked) {
+    g_dx_md_checked = true;
+    dx_check_user_lines(cx);
+  }
+  return ds;
+}
+
+// the whole of deps_ensure; install: run `mettle pkg install` even when
+// nothing changed (fetch)
+fn dx_ensure(p: Project*, install: bool) -> DepState* {
+  var cx: DxCx* = dx_cx_new(p);
+  dx_collect_paths(cx);
+  if (cx->local_names->len > 0 && !g_dx_local_noted) {
+    g_dx_local_noted = true;
+    note(
+      "using replacements from mbuild.local.mettle (" + sl_join(cx->local_names, ", ")
+        + "); mettle.package and mettle.lock are left as they are"
+    );
+  }
+  if (p->has_manifest && fs_is_file(p->root + "/mbuild.lock") && !p->opts->locked) {
+    sys_remove_file(p->root + "/mbuild.lock");
+    if (!g_dx_lock_noted) {
+      g_dx_lock_noted = true;
+      note("removed mbuild.lock: mettle pkg keeps the versions in mettle.lock");
+    }
+  }
+  var reqs: StrList* = dx_requires(cx);
+  dx_install(cx, reqs, install || p->opts->force);
+  free(reqs);
+  if (fs_is_file(p->root + "/mettle.package")) {
+    var lock: MpLock* = mp_lock_read(p->root);
+    sl_extend(cx->pick_names, lock->names);
+    sl_extend(cx->pick_vers, lock->vers);
+    sl_extend(cx->pick_shas, lock->shas);
+    free(lock);
+  }
+  dx_links(cx);
+  return dx_finish(cx);
+}
+
+export fn deps_ensure(p: Project*) -> DepState* {
+  return dx_ensure(p, false);
 }
 
 fn dx_block_begin() -> string {
@@ -2093,7 +1014,9 @@ fn dx_block_begin() -> string {
 }
 
 // replaces (or adds, or drops) the managed block of dir/mettle.deps; lines
-// outside the block are the user's and are kept. written only on change.
+// outside the block are the user's and mettle pkg's, and are kept. the block
+// goes above mettle pkg's lines: the first line naming a package wins.
+// written only on change.
 fn dx_write_mettle_deps(dir: string, lines: StrList*) {
   var file: string = dir + "/mettle.deps";
   var r: FsRead = fs_read(file);
@@ -2129,6 +1052,11 @@ fn dx_write_mettle_deps(dir: string, lines: StrList*) {
           placed = true;
         }
       } else {
+        var meq: int64 = s_find_byte(t, 61);
+        if (!placed && meq > 0 && dx_pkg_managed(s_trim(s_from(t, meq + 1)))) {
+          buf_add(b, block_text);
+          placed = true;
+        }
         buf_line(b, l);
         if (slen(t) > 0) {
           user = true;
@@ -2155,20 +1083,6 @@ fn dx_write_mettle_deps(dir: string, lines: StrList*) {
   fs_write_if_changed(file, text);
 }
 
-// what one package's mettle.deps block publishes to that package's own
-// files (the compiler takes the nearest mettle.deps first).
-struct DxBlock {
-  cx: DxCx*;
-  dir: string;          // the package directory (the file goes here)
-  man: Manifest*;       // its manifest, 0 when it has none
-  selected: StrList*;   // the registry and replaced packages of the build
-  is_root: bool;        // the root: also `mbuild=`, with warnings
-  local: bool;          // root or a path package: path dependencies apply
-  mods: StrList*;       // the selected registry packages
-  mans: DxMans*;        // their manifests (parallel to mods)
-  dep_includes: StrList*;  // for the root: the dependencies' -I directories
-}
-
 fn dx_path_by_dir(cx: DxCx*, dir: string) -> DxPath* {
   var i: int64 = 0;
   while (i < cx->paths->len) {
@@ -2178,27 +1092,6 @@ fn dx_path_by_dir(cx: DxCx*, dir: string) -> DxPath* {
     i = i + 1;
   }
   return (DxPath*)0;
-}
-
-// the directory the compiler should see for a selected package.
-fn dx_pkg_dir(cx: DxCx*, name: string) -> string {
-  if (dx_rpath_find(cx, name) != (DxRPath*)0) {
-    return dx_deps_dir(cx->p) + "/" + name;
-  }
-  return cx->deps_root + "/" + name;
-}
-
-// the manifest of a selected package, 0 when it has none.
-fn dx_block_man(bl: DxBlock*, name: string) -> Manifest* {
-  var rp: DxRPath* = dx_rpath_find(bl->cx, name);
-  if (rp != (DxRPath*)0) {
-    return rp->man;
-  }
-  var at: int64 = sl_index(bl->mods, name);
-  if (at < 0) {
-    return (Manifest*)0;
-  }
-  return bl->mans->items[at];
 }
 
 // a NAME=DIR line for every folder in the -I directories incs, so that files
@@ -2234,9 +1127,10 @@ fn dx_include_lines(dir: string, incs: StrList*, keep: StrList*, lines: StrList*
 
 // the packages the manifest declares, its path packages, itself
 // (`name=.`) and, for the root, the folders of its dependencies' -I
-// directories and the mbuild API; each package line names the package's
-// import root. a package's own block maps no -I folder: a line there would
-// beat the -I a build of the package passes for its target.
+// directories and the mbuild API. the root maps no registry package: mettle
+// pkg writes those lines and refuses a line it did not write. a package's own
+// block maps no -I folder: a line there would beat the -I a build of the
+// package passes for its target.
 fn dx_block_write(bl: DxBlock*) {
   var cx: DxCx* = bl->cx;
   var p: Project* = cx->p;
@@ -2248,8 +1142,15 @@ fn dx_block_write(bl: DxBlock*) {
     while (i < m->ndeps) {
       var d: DepSpec* = man_dep(m, i);
       i = i + 1;
-      if (slen(d->path) == 0 && sl_has(bl->selected, d->key) && !sl_has(used, d->key)) {
-        sl_push(lines, d->key + "=" + dx_rel(bl->dir, man_import_dir(dx_block_man(bl, d->key), dx_pkg_dir(cx, d->key))));
+      if (slen(d->path) > 0 || sl_has(used, d->key)) {
+        continue;
+      }
+      var rp: DxRPath* = dx_rpath_find(cx, d->key);
+      if (rp != (DxRPath*)0) {
+        sl_push(lines, d->key + "=" + dx_rel(bl->dir, man_import_dir(rp->man, rp->dir)));
+        sl_push(used, d->key);
+      } else if (!bl->is_root && slen(dx_pick_dir(cx, d->key)) > 0) {
+        sl_push(lines, d->key + "=" + dx_rel(bl->dir, dx_pick_dir(cx, d->key)));
         sl_push(used, d->key);
       }
     }
@@ -2314,119 +1215,6 @@ fn dx_replaced_kind(rs: ReplaceSpec*) -> string {
   return "version";
 }
 
-// the DepState for the selected packages (already in place) and the path
-// packages; also writes the mettle.deps blocks: the root's, and one in every
-// path package, package directory and path replacement.
-fn dx_finish(cx: DxCx*, a: DxLockArgs*, mans: DxMans*) -> DepState* {
-  var p: Project* = cx->p;
-  var ds: DepState* = depstate_empty(dx_deps_dir(p));
-  var selected: StrList* = sl_copy(a->mods);
-  var i: int64 = 0;
-  while (i < a->mods->len) {
-    var name: string = sl_get(a->mods, i);
-    var dm: DepModule;
-    dm.module = name;
-    dm.version = sl_get(a->vers, i);
-    dm.dir = dx_pkg_dir(cx, name);
-    dm.is_path = false;
-    dm.man = mans->items[i];
-    dm.replaced = dx_replaced_kind(man_replace_find(p->man, name));
-    dm.checksum = sl_get(a->shas, i);
-    dm.registry = sl_get(a->regs, i);
-    depstate_add(ds, dm);
-    i = i + 1;
-  }
-  i = 0;
-  while (i < cx->rpaths->len) {
-    var rp: DxRPath* = cx->rpaths->items[i];
-    var rm: DepModule;
-    rm.module = rp->module;
-    rm.version = s_empty();
-    rm.dir = rp->dir;
-    rm.is_path = false;
-    rm.man = rp->man;
-    rm.replaced = "path";
-    rm.checksum = s_empty();
-    rm.registry = s_empty();
-    depstate_add(ds, rm);
-    sl_add_uniq(selected, rp->module);
-    i = i + 1;
-  }
-  i = 0;
-  while (i < cx->paths->len) {
-    var pp: DxPath* = dx_path_at(cx, i);
-    var pm: DepModule;
-    pm.module = pp->key;
-    pm.version = s_empty();
-    pm.dir = pp->dir;
-    pm.is_path = true;
-    pm.man = pp->man;
-    pm.replaced = s_empty();
-    pm.checksum = s_empty();
-    pm.registry = s_empty();
-    depstate_add(ds, pm);
-    i = i + 1;
-  }
-  i = 0;
-  while (i < ds->n) {
-    var incs: StrList* = man_include_dirs(ds->mods[i].man, ds->mods[i].dir);
-    sl_extend_uniq(ds->includes, incs);
-    free(incs);
-    i = i + 1;
-  }
-  var bl: DxBlock* = new DxBlock;
-  bl->cx = cx;
-  bl->selected = selected;
-  bl->mods = a->mods;
-  bl->mans = mans;
-  bl->dir = p->root;
-  bl->man = p->man;
-  bl->is_root = true;
-  bl->local = true;
-  bl->dep_includes = ds->includes;
-  dx_block_write(bl);
-  bl->is_root = false;
-  bl->dep_includes = (StrList*)0;
-  i = 0;
-  while (i < cx->paths->len) {
-    var lp: DxPath* = dx_path_at(cx, i);
-    if (!s_eq(lp->dir, p->root)) {
-      bl->dir = lp->dir;
-      bl->man = lp->man;
-      dx_block_write(bl);
-    }
-    i = i + 1;
-  }
-  bl->local = false;
-  i = 0;
-  while (i < a->mods->len) {
-    var cdir: string = dx_pkg_dir(cx, sl_get(a->mods, i));
-    if (fs_is_dir(cdir) && !sys_is_link(cdir)) {
-      bl->dir = cdir;
-      bl->man = mans->items[i];
-      dx_block_write(bl);
-    }
-    i = i + 1;
-  }
-  i = 0;
-  while (i < cx->rpaths->len) {
-    var xp: DxRPath* = cx->rpaths->items[i];
-    if (!s_eq(xp->dir, p->root)) {
-      bl->dir = xp->dir;
-      bl->man = xp->man;
-      dx_block_write(bl);
-    }
-    i = i + 1;
-  }
-  free(bl);
-  free(selected);
-  if (!g_dx_md_checked) {
-    g_dx_md_checked = true;
-    dx_check_user_lines(cx);
-  }
-  return ds;
-}
-
 // the lines of the root mettle.deps outside mbuild's block: warnings once
 // per command.
 fn dx_check_user_lines(cx: DxCx*) {
@@ -2460,6 +1248,9 @@ fn dx_check_user_lines(cx: DxCx*) {
     }
     var name: string = s_trim(s_sub(t, 0, eq));
     var dir: string = s_trim(s_from(t, eq + 1));
+    if (dx_pkg_managed(dir)) {
+      continue;
+    }
     if (!cx->p->has_manifest) {
       if (!noted) {
         noted = true;
@@ -2478,276 +1269,6 @@ fn dx_check_user_lines(cx: DxCx*) {
   }
   free(lines);
 }
-
-fn dx_stamp_text(cx: DxCx*) -> string {
-  return "mbuild-deps-3\nlock " + hash_string(cx->lock->text) + "\nreqs " + cx->reqs_hash + "\nlocal " + dx_local_hash(cx->p) + "\n";
-}
-
-// a manifest from the registry cache only (the fast path); 0 when missing.
-fn dx_cached_manifest(cx: DxCx*, name: string, version: string, registry: string) -> Manifest* {
-  var ix: RegIndex* = reg_index(cx->p, registry, name, false);
-  g_dx_last_ix = ix;
-  if (!ix->ok || !ix->found) {
-    return (Manifest*)0;
-  }
-  return reg_manifest(cx->p, ix, version);
-}
-
-fn dx_lock_args(cx: DxCx*) -> DxLockArgs* {
-  var a: DxLockArgs* = dx_args_new(cx->lock->reqs);
-  sl_extend(a->mods, cx->lock->mods);
-  sl_extend(a->vers, cx->lock->vers);
-  sl_extend(a->regs, cx->lock->regs);
-  sl_extend(a->shas, cx->lock->shas);
-  return a;
-}
-
-// no registry: the stamp matches, every package directory carries the
-// marker of its locked version, and the replacement links are there.
-fn dx_fast(cx: DxCx*) -> DepState* {
-  var st: FsRead = fs_read(dx_stamp_path(cx->p));
-  if (!st.ok || !s_eq(st.data, dx_stamp_text(cx)) || !dx_links_present(cx)) {
-    return (DepState*)0;
-  }
-  var a: DxLockArgs* = dx_lock_args(cx);
-  var mans: DxMans* = dma_new();
-  var i: int64 = 0;
-  while (i < a->mods->len) {
-    var name: string = sl_get(a->mods, i);
-    var marker: string = dx_marker_line(name, sl_get(a->vers, i), sl_get(a->shas, i), sl_get(a->regs, i));
-    var nm: Manifest* = (Manifest*)0;
-    if (dx_has_marker(dx_deps_dir(cx->p) + "/" + name, marker)) {
-      nm = dx_cached_manifest(cx, name, sl_get(a->vers, i), sl_get(a->regs, i));
-    }
-    if (nm == (Manifest*)0) {
-      free(mans->items);
-      free(mans);
-      free(a);
-      return (DepState*)0;
-    }
-    dma_push(mans, nm);
-    i = i + 1;
-  }
-  verbose("dependencies: mbuild.lock unchanged, packages in place");
-  var ds: DepState* = dx_finish(cx, a, mans);
-  free(mans->items);
-  free(mans);
-  free(a);
-  return ds;
-}
-
-// update --all: every selected package the root does not require whose
-// selected version has a newer one in its line goes to g_dx_raise_mods /
-// g_dx_raise_vers. true when there is one.
-fn dx_find_raises(cx: DxCx*) -> bool {
-  g_dx_raise_mods = sl_new();
-  g_dx_raise_vers = sl_new();
-  var i: int64 = 0;
-  while (i < cx->mods->len) {
-    var m: DxMod* = dx_mod_at(cx, i);
-    i = i + 1;
-    if (m->sel < 0) {
-      continue;
-    }
-    var rooted: bool = false;
-    var k: int64 = 0;
-    while (k < m->reqs->len) {
-      if (dx_req_at(m->reqs, k)->root) {
-        rooted = true;
-      }
-      k = k + 1;
-    }
-    var label: string = sl_get(m->labels, m->sel);
-    if (rooted) {
-      continue;
-    }
-    var vs: StrList* = dx_versions(dx_index(cx, m, true), false);
-    var newer: string = dx_newest_in_line(vs, label);
-    free(vs);
-    if (slen(newer) > 0) {
-      sl_push(g_dx_raise_mods, m->module);
-      sl_push(g_dx_raise_vers, newer);
-      dx_announce("Updating", m->module, label + " -> " + newer + " (now required in mbuild.mettle)", newer);
-    }
-  }
-  return g_dx_raise_mods->len > 0;
-}
-
-// vendor/ in place of the registry: its modules.txt must name the
-// current lock. 0 when there is no vendor/.
-fn dx_vendor_state(cx: DxCx*) -> DepState* {
-  var p: Project* = cx->p;
-  var vdir: string = dx_vendor_dir(p);
-  var r: FsRead = fs_read(vdir + "/modules.txt");
-  if (!r.ok) {
-    return (DepState*)0;
-  }
-  var lines: StrList* = s_lines(r.data);
-  var fresh: bool = lines->len > 0 && s_eq(s_trim(sl_get(lines, 0)), "# lock " + hash_string(cx->lock->text)) && s_eq(cx->lock->reqs, cx->reqs_hash);
-  if (!fresh) {
-    dx_fail_hint("vendor/ is out of date with mbuild.lock", "run mbuild vendor (or delete vendor/)");
-  }
-  var a: DxLockArgs* = dx_args_new(cx->lock->reqs);
-  var mans: DxMans* = dma_new();
-  var i: int64 = 1;
-  while (i < lines->len) {
-    var f: StrList* = s_fields(sl_get(lines, i));
-    i = i + 1;
-    if (f->len < 3 || s_starts(sl_get(f, 0), "#")) {
-      free(f);
-      continue;
-    }
-    var name: string = sl_get(f, 0);
-    var file: string = vdir + "/" + name + ".toml";
-    var mr: FsRead = fs_read(file);
-    if (!fs_is_dir(vdir + "/" + name) || !mr.ok) {
-      dx_fail_hint("vendor/ is missing " + name, "run mbuild vendor (or delete vendor/)");
-    }
-    var li: int64 = sl_index(cx->lock->mods, name);
-    var reg: string = "";
-    if (li >= 0) {
-      reg = sl_get(cx->lock->regs, li);
-    }
-    sl_push(a->mods, name);
-    sl_push(a->vers, sl_get(f, 1));
-    sl_push(a->shas, sl_get(f, 2));
-    sl_push(a->regs, reg);
-    dma_push(mans, dx_parse_manifest(mr.data, vdir + "/" + name, file));
-    free(f);
-  }
-  free(lines);
-  cx->deps_root = vdir;
-  dx_make_links(cx);
-  verbose("dependencies: from vendor/");
-  var ds: DepState* = dx_finish(cx, a, mans);
-  free(mans->items);
-  free(mans);
-  free(a);
-  return ds;
-}
-
-// the whole of deps_ensure. unpin: packages whose lock pins are ignored;
-// slow: skip the fast path (fetch, update).
-fn dx_ensure(p: Project*, unpin: StrList*, slow: bool) -> DepState* {
-  var cx: DxCx* = dx_cx_new(p);
-  sl_extend(cx->unpin, unpin);
-  dx_collect_paths(cx);
-  cx->reqs_hash = dx_compute_reqs_hash(cx);
-  var local: bool = cx->local_names->len > 0;
-  if (local && !g_dx_local_noted) {
-    g_dx_local_noted = true;
-    note("using replacements from mbuild.local.mettle (" + sl_join(cx->local_names, ", ") + "); mbuild.lock is left as it is");
-  }
-  if (!g_dx_no_vendor) {
-    var vds: DepState* = dx_vendor_state(cx);
-    if (vds != (DepState*)0) {
-      return vds;
-    }
-  }
-  if (!slow && !p->opts->force) {
-    var fast: DepState* = dx_fast(cx);
-    if (fast != (DepState*)0) {
-      return fast;
-    }
-  }
-  var has_reqs: bool = cx->lock->mods->len > 0;
-  var k: int64 = 0;
-  while (k < p->man->ndeps) {
-    if (slen(man_dep(p->man, k)->path) == 0) {
-      has_reqs = true;
-    }
-    k = k + 1;
-  }
-  k = 0;
-  while (k < cx->paths->len) {
-    var pm: Manifest* = dx_path_at(cx, k)->man;
-    if (pm != (Manifest*)0 && pm->ndeps > 0) {
-      has_reqs = true;
-    }
-    k = k + 1;
-  }
-  if (has_reqs) {
-    status("Resolving", "dependencies");
-  }
-  dx_walk(cx);
-  dx_sort_mods(cx);
-  var a: DxLockArgs* = dx_args_new(cx->reqs_hash);
-  var mans: DxMans* = dma_new();
-  var picked: DxMods* = dmo_new();
-  var i: int64 = 0;
-  while (i < cx->mods->len) {
-    var m: DxMod* = dx_mod_at(cx, i);
-    i = i + 1;
-    if (m->sel < 0) {
-      continue;
-    }
-    dx_check_select(cx, m);
-    var label: string = sl_get(m->labels, m->sel);
-    var rv: RegVersion* = dx_find_version(dx_index(cx, m, false), label);
-    if (rv == (RegVersion*)0) {
-      dx_fail(m->module + " " + label + " is not in the index of registry " + m->ix->registry);
-    }
-    sl_push(a->mods, m->module);
-    sl_push(a->vers, label);
-    sl_push(a->regs, m->ix->registry);
-    sl_push(a->shas, dx_sha(rv));
-    dma_push(mans, m->mans->items[m->sel]);
-    dmo_push(picked, m);
-  }
-  if (g_dx_raise_all && dx_find_raises(cx)) {
-    free(picked->items);
-    free(picked);
-    free(mans->items);
-    free(mans);
-    free(a);
-    return (DepState*)0;
-  }
-  var text: string = dx_lock_render(a);
-  var changed: bool = !s_eq(text, cx->lock->text) && (cx->lock->exists || a->mods->len > 0);
-  if (changed && p->opts->locked && !local) {
-    var what: string = "mbuild.lock is missing";
-    if (cx->lock->exists) {
-      what = "mbuild.lock is out of date";
-    }
-    dx_fail_hint(what + " and --locked forbids changing it", "run the command without --locked (for example `mbuild fetch`) and commit the new mbuild.lock");
-  }
-  dx_lock_diff(cx->lock, a);
-  i = 0;
-  while (i < picked->len) {
-    var pm2: DxMod* = picked->items[i];
-    dx_materialise(cx, pm2->ix, dx_find_version(pm2->ix, sl_get(a->vers, i)));
-    i = i + 1;
-  }
-  free(picked->items);
-  free(picked);
-  dx_make_links(cx);
-  dx_prune(cx, a->mods);
-  var lock_file: string = dx_lock_path(p);
-  if (local) {
-    lock_file = dx_local_lock_path(p);
-    changed = !s_eq(text, cx->lock->text) || !fs_is_file(lock_file);
-  }
-  if (changed) {
-    fs_mkdirs(p_dir(lock_file));
-    if (!fs_write(lock_file, text)) {
-      dx_fail("cannot write " + lock_file);
-    }
-    cx->lock->text = text;
-  }
-  var ds: DepState* = dx_finish(cx, a, mans);
-  fs_mkdirs(p->state_dir);
-  fs_write(dx_stamp_path(p), dx_stamp_text(cx));
-  free(mans->items);
-  free(mans);
-  free(a);
-  return ds;
-}
-
-export fn deps_ensure(p: Project*) -> DepState* {
-  return dx_ensure(p, sl_new(), false);
-}
-
-// editing mbuild.mettle (through config.mettle)
 
 fn dx_set_dep(p: Project*, name: string, version: string) {
   if (!cfg_set_dep(p, name, version)) {
@@ -2773,34 +1294,6 @@ fn dx_refuse_locked(p: Project*, what: string) {
     dx_fail_hint(what + " would change mbuild.mettle, and --locked forbids it", "run it without --locked");
   }
 }
-
-// the concrete version `want` names for a package, as written into
-// mbuild.mettle (the index is refreshed first).
-fn dx_pick_for_get(cx: DxCx*, m: DxMod*, want: string) -> string {
-  dx_index(cx, m, true);
-  if (s_eq(want, "latest")) {
-    return dx_pick_latest(cx, m, "");
-  }
-  if (!sv_is(want)) {
-    dx_fail(m->module + "@" + want + ": registry packages have versions only (v1.2.0, v1, latest)");
-  }
-  return dx_pick_version(cx, m, want, "the command line");
-}
-
-// "note: vendor/ is out of date; run mbuild vendor" after an edit.
-fn dx_vendor_note(p: Project*) {
-  var r: FsRead = fs_read(dx_vendor_dir(p) + "/modules.txt");
-  if (!r.ok) {
-    return;
-  }
-  var lock: DxLock* = dx_lock_read(p);
-  if (!s_starts(r.data, "# lock " + hash_string(lock->text) + "\n")) {
-    note("vendor/ is out of date; run mbuild vendor");
-  }
-  free(lock);
-}
-
-// commands
 
 // a package name an import names that the manifest does not declare and
 // that is not local or a component: an import of it must be added.
@@ -2831,37 +1324,6 @@ fn dx_undeclared_path(cx: DxCx*, m: Manifest*, name: string) -> DxPath* {
   return (DxPath*)0;
 }
 
-// declares an imported package: at the version mbuild.lock already selects
-// (a direct import of a transitive package never moves it), else at the
-// newest stable version. false when no registry has it.
-fn dx_add_import(cx: DxCx*, name: string) -> bool {
-  var p: Project* = cx->p;
-  var label: string = "";
-  var reg: string = "";
-  var li: int64 = sl_index(cx->lock->mods, name);
-  if (li >= 0) {
-    label = sl_get(cx->lock->vers, li);
-    reg = sl_get(cx->lock->regs, li);
-  } else {
-    var ix: RegIndex* = reg_find(p, name, "", !p->opts->offline);
-    if (!ix->ok) {
-      dx_fail(dx_ix_err(ix));
-    }
-    if (!ix->found) {
-      note("no registry has a package named " + name + " (searched " + dx_reg_names(p) + ")");
-      return false;
-    }
-    var m: DxMod* = dx_mod_get(cx, name);
-    m->ix = ix;
-    drq_push(m->reqs, dx_req_new(name, "latest", "an import in this project", true));
-    label = dx_pick_latest(cx, m, "");
-    reg = ix->registry;
-  }
-  dx_announce("Adding", name, label + " (registry " + reg + ")", label);
-  dx_set_dep(p, name, label);
-  return true;
-}
-
 export fn deps_add_missing(p: Project*, modules: StrList*) -> bool {
   var cx: DxCx* = dx_cx_new(p);
   defer free(cx);
@@ -2879,105 +1341,13 @@ export fn deps_add_missing(p: Project*, modules: StrList*) -> bool {
     }
     sl_push(g_dx_looked, name);
     if (p->opts->locked) {
-      dx_fail_hint(name + " is imported but not required in mbuild.mettle, and --locked forbids adding it", "run `mbuild get " + name + "` (or build once without --locked) and commit mbuild.mettle and mbuild.lock");
+      dx_fail_hint(name + " is imported but not required in mbuild.mettle, and --locked forbids adding it", "run `mbuild get " + name + "` (or build once without --locked) and commit mbuild.mettle, mettle.package and mettle.lock");
     }
     if (dx_add_import(cx, name)) {
       added = true;
     }
   }
   return added;
-}
-
-export fn deps_cmd_get(p: Project*) -> int32 {
-  var args: StrList* = p->opts->rest;
-  if (args->len == 0) {
-    error_msg("usage: mbuild get NAME[@VERSION]...  (VERSION: latest, v1.2.3, v1.2 or v1)");
-    return 2;
-  }
-  dx_refuse_locked(p, "mbuild get");
-  dx_need_mbfile(p);
-  g_dx_no_vendor = true;
-  var cx: DxCx* = dx_cx_new(p);
-  defer free(cx);
-  dx_collect_paths(cx);
-  var names: StrList* = sl_new();
-  defer free(names);
-  var labels: StrList* = sl_new();
-  defer free(labels);
-  var i: int64 = 0;
-  while (i < args->len) {
-    var arg: string = s_trim(sl_get(args, i));
-    i = i + 1;
-    var name: string = arg;
-    var want: string = "latest";
-    var at: int64 = s_rfind_byte(arg, 64);
-    if (at >= 0) {
-      name = s_sub(arg, 0, at);
-      if (at + 1 < slen(arg)) {
-        want = s_from(arg, at + 1);
-      }
-    }
-    var d: DepSpec* = man_dep_find(p->man, name);
-    if (d != (DepSpec*)0 && d->pathv) {
-      if (!sv_is(want)) {
-        error_msg("'" + name + "' is a path dependency with a version: give one (" + name + "@v1.2.0)");
-        return 1;
-      }
-      var nd: DepSpec = *d;
-      nd.pver = sv_canonical(want);
-      var k: int64 = 0;
-      while (k < cx->paths->len) {
-        if (s_eq(dx_path_at(cx, k)->key, name)) {
-          dx_check_pathv(p, dx_path_at(cx, k)->man, &nd, p->root);
-        }
-        k = k + 1;
-      }
-      cfg_set_dep(p, name, nd.pver);
-      continue;
-    }
-    if (d != (DepSpec*)0 && slen(d->path) > 0) {
-      error_msg("'" + name + "' is a path dependency; edit its mb_dep_path in mbuild.mettle instead");
-      return 1;
-    }
-    if (d == (DepSpec*)0 && !man_is_package_name(name)) {
-      error_msg("'" + name + "' is not a package name (a lower-case letter, then lower-case letters, digits and '_')");
-      return 1;
-    }
-    if (dx_rpath_find(cx, name) != (DxRPath*)0) {
-      error_msg(name + " is replaced by a local path; remove the replacement to choose a version");
-      return 1;
-    }
-    if (dx_is_local_module(cx, name)) {
-      error_msg(name + " is this project or one of its path packages");
-      return 1;
-    }
-    var m: DxMod* = dx_mod_get(cx, name);
-    drq_push(m->reqs, dx_req_new(name, want, "the command line", true));
-    sl_push(names, name);
-    sl_push(labels, dx_pick_for_get(cx, m, want));
-  }
-  if (names->len == 0) {
-    return 0;
-  }
-  dx_arm(p);
-  i = 0;
-  while (i < names->len) {
-    var n: string = sl_get(names, i);
-    var label: string = sl_get(labels, i);
-    i = i + 1;
-    var od: DepSpec* = man_dep_find(p->man, n);
-    if (od == (DepSpec*)0) {
-      dx_announce("Adding", n, label, label);
-      dx_set_dep(p, n, label);
-    } else if (!s_eq(od->version, label)) {
-      dx_announce("Updating", n, od->version + " -> " + label, label);
-      dx_set_dep(p, n, label);
-    }
-  }
-  dx_ensure(p, names, false);
-  dx_disarm();
-  dx_vendor_note(p);
-  return 0;
 }
 
 export fn deps_cmd_remove(p: Project*) -> int32 {
@@ -2988,7 +1358,6 @@ export fn deps_cmd_remove(p: Project*) -> int32 {
   }
   dx_refuse_locked(p, "mbuild remove");
   dx_need_mbfile(p);
-  g_dx_no_vendor = true;
   var i: int64 = 0;
   while (i < args->len) {
     var name: string = sl_get(args, i);
@@ -3001,55 +1370,8 @@ export fn deps_cmd_remove(p: Project*) -> int32 {
     dx_arm(p);
     dx_remove_dep(p, name);
   }
-  dx_ensure(p, sl_new(), false);
+  dx_ensure(p, false);
   dx_disarm();
-  dx_vendor_note(p);
-  return 0;
-}
-
-export fn deps_cmd_update(p: Project*) -> int32 {
-  var req: UpdateReq* = new UpdateReq;
-  req->modules = sl_new();
-  req->all = false;
-  req->major = false;
-  var ai: int64 = 0;
-  while (ai < p->opts->rest->len) {
-    var arg: string = sl_get(p->opts->rest, ai);
-    ai = ai + 1;
-    if (s_eq(arg, "--all")) {
-      req->all = true;
-    } else if (s_eq(arg, "--major")) {
-      req->major = true;
-    } else {
-      sl_push(req->modules, arg);
-    }
-  }
-  if (req->all && req->modules->len > 0) {
-    error_msg("mbuild update --all takes no package names");
-    free(req);
-    return 2;
-  }
-  dx_refuse_locked(p, "mbuild update");
-  g_dx_no_vendor = true;
-  var plan: UpdatePlan* = deps_plan_update(p, req);
-  var before: FsRead = fs_read(dx_lock_path(p));
-  if (plan->mods->len > 0) {
-    dx_apply(p, plan->mods, plan->tos, false);
-  }
-  var k: int64 = 0;
-  while (k < plan->lines_mods->len) {
-    var v: string = sl_get(plan->lines_vers, k);
-    status("Newer", sl_get(plan->lines_mods, k) + " " + v + " is a new compatibility line (" + sv_line(v) + "): `mbuild update --major " + sl_get(plan->lines_mods, k) + "`");
-    k = k + 1;
-  }
-  var after: FsRead = fs_read(dx_lock_path(p));
-  var same: bool = (before.ok == after.ok) && (!after.ok || s_eq(after.data, before.data));
-  if (plan->mods->len == 0 && plan->lines_mods->len == 0 && same) {
-    status("Checked", "dependencies are up to date");
-  }
-  dx_vendor_note(p);
-  free(plan);
-  free(req);
   return 0;
 }
 
@@ -3061,7 +1383,6 @@ export fn deps_cmd_tidy(p: Project*, used_modules: StrList*) -> int32 {
   dx_refuse_locked(p, "mbuild tidy");
   dx_need_mbfile(p);
   cfg_move_deps(p);
-  g_dx_no_vendor = true;
   dx_arm(p);
   var adopted: StrList* = dx_adopt(p, true);
   defer free(adopted);
@@ -3114,9 +1435,8 @@ export fn deps_cmd_tidy(p: Project*, used_modules: StrList*) -> int32 {
     dx_add_path_deps(p, paths);
   }
   free(paths);
-  dx_ensure(p, sl_new(), false);
+  dx_ensure(p, false);
   dx_disarm();
-  dx_vendor_note(p);
   free(drop);
   free(done);
   return 0;
@@ -3214,7 +1534,7 @@ fn dx_describe(p: Project*, dm: DepModule*) -> string {
     }
     return dm->module + " => " + dm->version + dim(tail);
   }
-  return dm->module + " " + dm->version + " " + dim("(" + dm->registry + ")");
+  return dm->module + " " + dm->version + " " + dim("(registry)");
 }
 
 struct DxTree {
@@ -3305,34 +1625,6 @@ export fn deps_cmd_list(p: Project*) -> int32 {
   return 0;
 }
 
-// indexes, manifests and archives for everything in the lock, so --offline
-// builds work afterwards.
-export fn deps_cmd_fetch(p: Project*) -> int32 {
-  var refresh_was: bool = g_dx_refresh;
-  g_dx_refresh = !p->opts->offline;
-  var ds: DepState* = dx_ensure(p, sl_new(), true);
-  g_dx_refresh = refresh_was;
-  var n: int64 = 0;
-  var i: int64 = 0;
-  while (i < ds->n) {
-    var dm: DepModule* = &ds->mods[i];
-    i = i + 1;
-    if (dm->is_path || slen(dm->registry) == 0) {
-      continue;
-    }
-    var ix: RegIndex* = reg_index(p, dm->registry, dm->module, false);
-    g_dx_last_ix = ix;
-    if (!ix->ok || !ix->found || slen(reg_fetch(p, ix, dm->version)) == 0) {
-      fail(reg_error());
-    }
-    n = n + 1;
-  }
-  status("Fetched", "{n} package(s); builds can now run with --offline");
-  return 0;
-}
-
-// interface types
-
 export struct DepSnap {
   files: StrList*;
   texts: StrList*;
@@ -3361,26 +1653,6 @@ export struct ApiQuery {
   to_version: string;
   files: StrList*;      // the files whose uses are listed (0 or empty: the project's files importing the package)
   with_added: bool;     // also list `added` entries (default: only what breaks callers)
-}
-
-// the resolved graph without extracting (why, outdated)
-
-fn dx_graph(p: Project*) -> DxCx* {
-  var cx: DxCx* = dx_cx_new(p);
-  dx_collect_paths(cx);
-  cx->reqs_hash = dx_compute_reqs_hash(cx);
-  dx_walk(cx);
-  dx_sort_mods(cx);
-  return cx;
-}
-
-// the package a command-line name means: a dependency or a package in the
-// lock; "" when it is neither.
-fn dx_name_module(cx: DxCx*, name: string) -> string {
-  if (man_dep_find(cx->p->man, name) != (DepSpec*)0 || sl_has(cx->lock->mods, name) || dx_mod_find(cx, name) != (DxMod*)0) {
-    return name;
-  }
-  return s_empty();
 }
 
 // "<label>file:line" for each import of `name/...` in the .mettle files
@@ -3432,409 +1704,6 @@ fn dx_files_importing(p: Project*, cx: DxCx*, name: string) -> StrList* {
   }
   return hits;
 }
-
-// mbuild why NAME
-
-export fn deps_cmd_why(p: Project*) -> int32 {
-  if (p->opts->rest->len != 1) {
-    error_msg("usage: mbuild why NAME  (with two arguments, `mbuild why A B` asks the compiler)");
-    return 2;
-  }
-  var name: string = sl_get(p->opts->rest, 0);
-  var ds: DepState* = deps_ensure(p);
-  var cx: DxCx* = dx_graph(p);
-  defer free(cx);
-  var pathdep: DepSpec* = man_dep_find(p->man, name);
-  if (pathdep != (DepSpec*)0 && slen(pathdep->path) > 0) {
-    say(pathdep->key + " (path " + pathdep->path + ", required by mbuild.mettle)");
-    return 0;
-  }
-  var rp: DxRPath* = dx_rpath_find(cx, name);
-  var module: string = dx_name_module(cx, name);
-  if (slen(module) == 0 && rp == (DxRPath*)0) {
-    error_msg("'" + name + "' is not a dependency of this project (with two arguments, `mbuild why A B` asks the compiler)");
-    return 1;
-  }
-  module = name;
-  var m: DxMod* = dx_mod_find(cx, module);
-  if ((m == (DxMod*)0 || m->sel < 0) && rp == (DxRPath*)0) {
-    error_msg(module + " is not in the build");
-    return 1;
-  }
-  var reqs: DxReqs* = (DxReqs*)0;
-  var head: string = "";
-  var reason: string = "";
-  var rs: ReplaceSpec* = man_replace_find(p->man, module);
-  if (rp != (DxRPath*)0) {
-    head = module + " => " + rp->rel;
-    reqs = rp->reqs;
-  } else {
-    head = module + " " + sl_get(m->labels, m->sel);
-    reqs = dx_live_reqs(cx, m);
-  }
-  var rows: StrList* = sl_new();
-  var i: int64 = 0;
-  var rootpin: bool = false;
-  while (i < reqs->len) {
-    var r: DxReq* = dx_req_at(reqs, i);
-    sl_add_uniq(rows, dx_chain(cx, r->from) + " requires " + r->spec);
-    if (r->root && s_eq(r->spec, "latest")) {
-      rootpin = true;
-    }
-    i = i + 1;
-  }
-  if (rs != (ReplaceSpec*)0 && (rp != (DxRPath*)0 || (m != (DxMod*)0 && m->rep_req != (DxReq*)0))) {
-    reason = "replaced in mbuild.mettle";
-    if (rs->local) {
-      reason = "replaced in mbuild.local.mettle";
-    }
-  } else if (rootpin) {
-    reason = "pinned by mbuild.mettle";
-  } else if (rows->len == 1) {
-    reason = "the only requirement";
-  } else {
-    reason = "the highest of the versions required";
-  }
-  say(head + " (selected: " + reason + ")");
-  say("  required by:");
-  i = 0;
-  while (i < rows->len) {
-    say("    " + sl_get(rows, i));
-    i = i + 1;
-  }
-  var hits: StrList* = sl_new();
-  dx_import_hits(p->root, module, "", hits, false);
-  i = 0;
-  while (i < cx->paths->len) {
-    var pp: DxPath* = dx_path_at(cx, i);
-    if (!p_has_prefix_dir(pp->dir, p->root)) {
-      dx_import_hits(pp->dir, module, "path package " + pp->key + ": ", hits, false);
-    }
-    i = i + 1;
-  }
-  i = 0;
-  while (i < ds->n) {
-    var dm: DepModule* = &ds->mods[i];
-    i = i + 1;
-    if (dm->is_path || s_eq(dm->module, module)) {
-      continue;
-    }
-    var label: string = dm->module + " " + dm->version + ": ";
-    if (s_eq(dm->replaced, "path")) {
-      label = dm->module + " (replaced): ";
-    }
-    dx_import_hits(dm->dir, module, label, hits, false);
-  }
-  say("  imported by:");
-  if (hits->len == 0) {
-    say("    (not imported by any file: `mbuild tidy` would drop the requirement)");
-  }
-  i = 0;
-  while (i < hits->len) {
-    say("    " + sl_get(hits, i));
-    i = i + 1;
-  }
-  free(hits);
-  free(rows);
-  return 0;
-}
-
-// mbuild outdated [-v] [NAME]
-
-fn dx_outdated_row(cx: DxCx*, m: DxMod*, cells: StrList*, newer: StrList*) {
-  var label: string = sl_get(m->labels, m->sel);
-  var vs: StrList* = dx_versions(dx_index(cx, m, !cx->p->opts->offline), false);
-  var compat: string = "-";
-  var latest: string = "-";
-  var c: string = dx_newest_in_line(vs, label);
-  if (slen(c) > 0) {
-    compat = c;
-  }
-  var st: string = dx_newest_stable(vs);
-  var top: string = sv_max(vs);
-  if (vs->len > 0) {
-    top = sl_get(vs, vs->len - 1);
-  }
-  if (slen(st) > 0 && sv_cmp(st, label) > 0 && !s_eq(sv_line(st), sv_line(label))) {
-    latest = st + " (new line)";
-  } else if (slen(top) > 0 && slen(sv_parse(top).pre) > 0 && sv_cmp(top, label) > 0 && (slen(st) == 0 || sv_cmp(top, st) > 0) && !s_eq(top, compat)) {
-    latest = top + " (pre)";
-  }
-  var i: int64 = vs->len - 1;
-  while (i >= 0) {
-    if (sv_cmp(sl_get(vs, i), label) > 0) {
-      sl_push(newer, sl_get(vs, i));
-    }
-    i = i - 1;
-  }
-  free(vs);
-  var by: string = "";
-  var live: DxReqs* = dx_live_reqs(cx, m);
-  var i2: int64 = 0;
-  while (i2 < live->len) {
-    var r: DxReq* = dx_req_at(live, i2);
-    if (r->root) {
-      by = "mbuild.mettle";
-    } else if (slen(by) == 0) {
-      by = r->from;
-    }
-    i2 = i2 + 1;
-  }
-  free(live);
-  if (slen(by) == 0) {
-    by = "-";
-  }
-  sl_push(cells, m->module);
-  sl_push(cells, label);
-  sl_push(cells, compat);
-  sl_push(cells, latest);
-  sl_push(cells, by);
-}
-
-fn dx_meta(m: Manifest*, key: string) -> string {
-  var i: int64 = 0;
-  while (i < m->meta->len) {
-    var kv: string = sl_get(m->meta, i);
-    if (s_starts(kv, key + "=")) {
-      return s_from(kv, slen(key) + 1);
-    }
-    i = i + 1;
-  }
-  return s_empty();
-}
-
-export fn deps_cmd_outdated(p: Project*) -> int32 {
-  var only: string = "";
-  if (p->opts->rest->len > 0) {
-    only = sl_get(p->opts->rest, 0);
-  }
-  deps_ensure(p);
-  var cx: DxCx* = dx_graph(p);
-  defer free(cx);
-  if (slen(only) > 0 && dx_mod_find(cx, only) == (DxMod*)0) {
-    error_msg(only + " is not in the build");
-    return 1;
-  }
-  var cells: StrList* = sl_of("NAME");
-  sl_push(cells, "CURRENT");
-  sl_push(cells, "COMPATIBLE");
-  sl_push(cells, "LATEST");
-  sl_push(cells, "REQUIRED BY");
-  var extra: StrList* = sl_of("");
-  var i: int64 = 0;
-  while (i < cx->mods->len) {
-    var m: DxMod* = dx_mod_at(cx, i);
-    i = i + 1;
-    if (m->sel < 0 || (slen(only) > 0 && !s_eq(m->module, only))) {
-      continue;
-    }
-    var newer: StrList* = sl_new();
-    dx_outdated_row(cx, m, cells, newer);
-    var b: Buf* = buf_new();
-    if (p->opts->verbose) {
-      var k: int64 = 0;
-      while (k < newer->len && k < 5) {
-        var nm: Manifest* = reg_manifest(p, m->ix, sl_get(newer, k));
-        var desc: string = "";
-        if (nm != (Manifest*)0) {
-          desc = dx_meta(nm, "description");
-        }
-        buf_line(b, "    " + sl_get(newer, k) + " " + desc);
-        k = k + 1;
-      }
-    }
-    if (slen(only) > 0) {
-      var n: int64 = cells->len;
-      var to: string = sl_get(cells, n - 2);
-      if (s_eq(to, "-")) {
-        to = sl_get(cells, n - 3);
-      }
-      var sp: int64 = s_find_byte(to, 32);
-      if (sp > 0) {
-        to = s_sub(to, 0, sp);
-      }
-      var from: string = sl_get(m->labels, m->sel);
-      if (!s_eq(to, "-") && sv_is(from) && sv_is(to)) {
-        var q: ApiQuery* = new ApiQuery;
-        q->module = m->module;
-        q->from_version = from;
-        q->to_version = to;
-        q->files = (StrList*)0;
-        q->with_added = true;
-        var rep: string = deps_api_report(p, q);
-        free(q);
-        if (slen(rep) > 0) {
-          buf_line(b, rep);
-        }
-      }
-    }
-    sl_push(extra, buf_take(b));
-    free(newer);
-  }
-  var widths: int64* = (int64*)malloc(5 * 8);
-  var c: int64 = 0;
-  while (c < 5) {
-    widths[c] = 0;
-    c = c + 1;
-  }
-  i = 0;
-  while (i < cells->len) {
-    if (slen(sl_get(cells, i)) > widths[i % 5]) {
-      widths[i % 5] = slen(sl_get(cells, i));
-    }
-    i = i + 1;
-  }
-  var row: int64 = 0;
-  while (row * 5 < cells->len) {
-    var b2: Buf* = buf_new();
-    c = 0;
-    while (c < 5) {
-      var cell: string = sl_get(cells, row * 5 + c);
-      if (c < 4) {
-        buf_add(b2, s_pad_right(cell, widths[c] + 2));
-      } else {
-        buf_add(b2, cell);
-      }
-      c = c + 1;
-    }
-    say(s_trim(buf_take(b2)));
-    var ex: string = sl_get(extra, row);
-    if (slen(ex) > 0) {
-      print(ex);
-    }
-    row = row + 1;
-  }
-  free(widths);
-  free(cells);
-  free(extra);
-  if (p->opts->offline) {
-    say("(--offline: indexes not refreshed)");
-  }
-  return 0;
-}
-
-// mbuild vendor [--remove]
-
-fn dx_toml_scalar(kind: string, text: string) -> string {
-  if (s_eq(kind, "1")) {
-    return toml_quote(text);
-  }
-  return text;
-}
-
-fn dx_toml_value(v: TomlValue*) -> string {
-  if (v->kind == 1) {
-    return toml_quote(v->text);
-  }
-  var parts: StrList* = sl_new();
-  var i: int64 = 0;
-  var out_s: string = v->text;
-  if (v->kind == 4) {
-    while (i < v->items->len) {
-      sl_push(parts, dx_toml_scalar(sl_get(v->item_kinds, i), sl_get(v->items, i)));
-      i = i + 1;
-    }
-    out_s = "[" + sl_join(parts, ", ") + "]";
-  } else if (v->kind == 5) {
-    while (i < v->fields->len) {
-      sl_push(parts, toml_key_literal(sl_get(v->fields, i)) + " = " + dx_toml_scalar(sl_get(v->field_kinds, i), sl_get(v->field_values, i)));
-      i = i + 1;
-    }
-    out_s = "{{ " + sl_join(parts, ", ") + " }";
-  }
-  free(parts);
-  return out_s;
-}
-
-fn dx_toml_section(b: Buf*, doc: Toml*, sec: string) {
-  if (slen(sec) > 0) {
-    buf_line(b, "[" + toml_section_literal(sec) + "]");
-  }
-  var i: int64 = 0;
-  while (i < doc->n) {
-    var e: TomlEntry* = doc->entries[i];
-    if (s_eq(e->section, sec)) {
-      buf_line(b, toml_key_literal(e->key) + " = " + dx_toml_value(e->value));
-    }
-    i = i + 1;
-  }
-}
-
-// TOML text for a parsed document: vendor/<name>.toml keeps a registry
-// manifest beside its package.
-fn dx_toml_text(doc: Toml*) -> string {
-  var b: Buf* = buf_new();
-  dx_toml_section(b, doc, "");
-  var s: int64 = 0;
-  while (s < doc->sections->len) {
-    dx_toml_section(b, doc, sl_get(doc->sections, s));
-    s = s + 1;
-  }
-  return buf_take(b);
-}
-
-fn dx_copy_tree(from: string, to: string) -> bool {
-  var files: StrList* = fs_walk(from, "", (StrList*)0);
-  var ok: bool = true;
-  var i: int64 = 0;
-  while (i < files->len && ok) {
-    var rel: string = sl_get(files, i);
-    i = i + 1;
-    var dst: string = to + "/" + rel;
-    fs_mkdirs(p_dir(dst));
-    ok = fs_copy(from + "/" + rel, dst);
-  }
-  free(files);
-  return ok;
-}
-
-export fn deps_cmd_vendor(p: Project*) -> int32 {
-  var vdir: string = dx_vendor_dir(p);
-  if (sl_has(p->opts->rest, "--remove")) {
-    if (fs_exists(vdir)) {
-      sys_remove_tree(vdir);
-      status("Removed", "vendor/");
-    }
-    return 0;
-  }
-  g_dx_no_vendor = true;
-  var ds: DepState* = deps_ensure(p);
-  g_dx_no_vendor = false;
-  var lock: DxLock* = dx_lock_read(p);
-  if (fs_exists(vdir)) {
-    sys_remove_tree(vdir);
-  }
-  fs_mkdirs(vdir);
-  var b: Buf* = buf_new();
-  buf_line(b, "# lock " + hash_string(lock->text));
-  var n: int64 = 0;
-  var i: int64 = 0;
-  while (i < ds->n) {
-    var dm: DepModule* = &ds->mods[i];
-    i = i + 1;
-    if (dm->is_path) {
-      continue;
-    }
-    if (s_eq(dm->replaced, "path")) {
-      warn(dm->module + " is replaced by a local path and is not vendored");
-      continue;
-    }
-    if (!dx_copy_tree(dm->dir, vdir + "/" + dm->module) || dm->man == (Manifest*)0 || !fs_write(vdir + "/" + dm->module + ".toml", dx_toml_text(dm->man->doc))) {
-      error_msg("cannot copy " + dm->module + " into " + vdir);
-      buf_free(b);
-      free(lock);
-      return 1;
-    }
-    buf_line(b, dm->module + " " + dm->version + " " + dm->checksum);
-    n = n + 1;
-  }
-  fs_write(vdir + "/modules.txt", buf_take(b));
-  free(lock);
-  status("Vendored", "{n} package(s) into vendor/");
-  return 0;
-}
-
-// mettle.deps adoption
 
 // adds an `mb_dep_path("name", "dir");` line per pair ("name\ndir") where a
 // new dependency goes.
@@ -3901,7 +1770,9 @@ fn dx_adopt(p: Project*, write: bool) -> StrList* {
       }
       abs = p_clean(abs);
       var where_at: string = "mettle.deps:" + s_int(n) + ": " + t;
-      if (!man_is_package_name(name)) {
+      if (dx_pkg_managed(dir)) {
+        keep = true;
+      } else if (!man_is_package_name(name)) {
         if (write) {
           warn(where_at + ": " + name + " is not a package name; it stays in mettle.deps");
         }
@@ -3948,30 +1819,8 @@ export fn deps_adopt_mettle_deps(p: Project*, write: bool) -> int32 {
   return (int32)n;
 }
 
-// snapshot, restore, update plans (12.9; build drives verification)
-
 export fn deps_snapshot(p: Project*) -> DepSnap* {
   return dx_snap_take(p);
-}
-
-// writes the snapshot back and extracts the old versions again (from the
-// download cache). prints nothing.
-export fn deps_restore(p: Project*, s: DepSnap*) {
-  var armed: DepSnap* = g_dx_guard;
-  g_dx_guard = (DepSnap*)0;
-  dx_snap_write(s);
-  sys_remove_file(dx_stamp_path(p));
-  if (fs_is_file(dx_mbfile_path(p))) {
-    var m: Manifest* = cfg_load(p);
-    if (m != (Manifest*)0) {
-      p->man = m;
-    }
-  }
-  var quiet: bool = g_quiet;
-  g_quiet = true;
-  dx_ensure(p, sl_new(), false);
-  g_quiet = quiet;
-  g_dx_guard = armed;
 }
 
 fn dx_plan_push(u: UpdatePlan*, module: string, from: string, to: string, kind: string, cands: string) {
@@ -3980,226 +1829,6 @@ fn dx_plan_push(u: UpdatePlan*, module: string, from: string, to: string, kind: 
   sl_push(u->tos, to);
   sl_push(u->kinds, kind);
   sl_push(u->cands, cands);
-}
-
-fn dx_kind(from: string, to: string) -> string {
-  if (s_eq(sv_line(from), sv_line(to))) {
-    return "compatible";
-  }
-  return "major";
-}
-
-export fn deps_plan_update(p: Project*, r: UpdateReq*) -> UpdatePlan* {
-  var u: UpdatePlan* = new UpdatePlan;
-  u->mods = sl_new();
-  u->froms = sl_new();
-  u->tos = sl_new();
-  u->kinds = sl_new();
-  u->cands = sl_new();
-  u->lines_mods = sl_new();
-  u->lines_vers = sl_new();
-  var cx: DxCx* = dx_cx_new(p);
-  dx_collect_paths(cx);
-  var only: StrList* = sl_new();
-  var i: int64 = 0;
-  if (r->modules != (StrList*)0) {
-    while (i < r->modules->len) {
-      var name: string = sl_get(r->modules, i);
-      if (man_dep_find(p->man, name) == (DepSpec*)0 && !sl_has(cx->lock->mods, name)) {
-        dx_fail(name + " is neither a dependency in mbuild.mettle nor a package in mbuild.lock");
-      }
-      sl_push(only, name);
-      i = i + 1;
-    }
-  }
-  // (package, spec) of everything the plan looks at.
-  var mods: StrList* = sl_new();
-  var specs: StrList* = sl_new();
-  i = 0;
-  while (i < p->man->ndeps) {
-    var dep: DepSpec* = man_dep(p->man, i);
-    i = i + 1;
-    if (slen(dep->path) > 0 || dx_is_local_module(cx, dep->key) || sl_has(mods, dep->key)) {
-      continue;
-    }
-    if (only->len > 0 && !sl_has(only, dep->key)) {
-      continue;
-    }
-    sl_push(mods, dep->key);
-    sl_push(specs, dep->version);
-  }
-  i = 0;
-  while (i < cx->lock->mods->len) {
-    var lm: string = sl_get(cx->lock->mods, i);
-    i = i + 1;
-    if (sl_has(mods, lm) || dx_is_local_module(cx, lm)) {
-      continue;
-    }
-    if ((only->len > 0 && sl_has(only, lm)) || (only->len == 0 && r->all)) {
-      sl_push(mods, lm);
-      sl_push(specs, sl_get(cx->lock->vers, i - 1));
-    }
-  }
-  i = 0;
-  while (i < mods->len) {
-    var module: string = sl_get(mods, i);
-    var spec: string = sl_get(specs, i);
-    i = i + 1;
-    var m: DxMod* = dx_mod_get(cx, module);
-    drq_push(m->reqs, dx_req_new(module, spec, "mbuild.mettle", true));
-    var vs: StrList* = dx_versions(dx_index(cx, m, true), false);
-    var li: int64 = sl_index(cx->lock->mods, module);
-    var lv: string = "";
-    if (li >= 0) {
-      lv = sl_get(cx->lock->vers, li);
-    }
-    var direct: bool = man_dep_find(p->man, module) != (DepSpec*)0;
-    if (sv_is(spec) && !dx_is_partial(spec)) {
-      var cur: string = spec;
-      if (sv_is(lv) && sv_cmp(lv, spec) > 0) {
-        cur = lv;
-      }
-      var target: string = "";
-      if (r->major) {
-        target = dx_newest_stable(vs);
-        if (slen(target) > 0 && sv_cmp(target, cur) <= 0) {
-          target = s_empty();
-        }
-      } else {
-        target = dx_newest_in_line(vs, cur);
-      }
-      if (!direct && !r->all) {
-        // a named transitive package moves only with --all.
-        target = s_empty();
-      }
-      if (slen(target) > 0) {
-        dx_plan_push(u, module, cur, target, dx_kind(cur, target), dx_candidates(vs, cur, target, r->major));
-      }
-      var base: string = cur;
-      if (slen(target) > 0) {
-        base = target;
-      }
-      var st: string = dx_newest_stable(vs);
-      if (!r->major && slen(st) > 0 && sv_cmp(st, base) > 0 && !s_eq(sv_line(st), sv_line(base))) {
-        sl_push(u->lines_mods, module);
-        sl_push(u->lines_vers, st);
-      }
-    } else if (s_eq(spec, "latest") && sv_is(lv)) {
-      var newest: string = dx_newest_stable(vs);
-      if (slen(newest) > 0 && sv_cmp(newest, lv) > 0) {
-        dx_plan_push(u, module, lv, newest, dx_kind(lv, newest), dx_candidates(vs, lv, newest, true));
-      }
-    }
-    free(vs);
-  }
-  free(only);
-  free(mods);
-  free(specs);
-  free(cx);
-  return u;
-}
-
-// get/update: set each package's version in mbuild.mettle (adding
-// transitive ones; `latest` stays and is only unpinned), unpin them,
-// resolve.
-fn dx_apply(p: Project*, mods: StrList*, vers: StrList*, quiet: bool) -> DepState* {
-  dx_arm(p);
-  g_dx_no_vendor = true;
-  var lock: DxLock* = dx_lock_read(p);
-  var unpin: StrList* = sl_new();
-  var i: int64 = 0;
-  while (i < mods->len) {
-    var module: string = sl_get(mods, i);
-    var ver: string = sl_get(vers, i);
-    i = i + 1;
-    var sp: int64 = s_find_byte(ver, 32);
-    if (sp > 0) {
-      ver = s_sub(ver, 0, sp);
-    }
-    var d: DepSpec* = man_dep_find(p->man, module);
-    if (d == (DepSpec*)0) {
-      var li: int64 = sl_index(lock->mods, module);
-      if (sv_is(ver) && (li < 0 || !s_eq(sl_get(lock->vers, li), ver))) {
-        dx_set_dep(p, module, ver);
-      }
-    } else if (slen(d->path) == 0 && sv_is(ver) && !s_eq(d->version, "latest") && !s_eq(d->version, ver)) {
-      dx_set_dep(p, module, ver);
-    }
-    sl_push(unpin, module);
-  }
-  free(lock);
-  var quiet_was: bool = g_quiet;
-  if (quiet) {
-    g_quiet = true;
-  }
-  var refresh_was: bool = g_dx_refresh;
-  g_dx_refresh = true;
-  var ds: DepState* = dx_ensure(p, unpin, true);
-  free(unpin);
-  g_dx_refresh = refresh_was;
-  g_quiet = quiet_was;
-  dx_disarm();
-  return ds;
-}
-
-// prints no status lines (build prints the summary); warnings still show.
-// an error that stops resolution writes the files back first.
-export fn deps_apply(p: Project*, mods: StrList*, vers: StrList*) -> DepState* {
-  return dx_apply(p, mods, vers, true);
-}
-
-// API reports
-
-// the exported surface of one version from its archive, extracted into
-// .mbuild/tmp/api/<name>@<version>; 0 when it cannot be had.
-fn dx_surface_ix(p: Project*, ix: RegIndex*, version: string) -> ApiSurface* {
-  var rv: RegVersion* = dx_find_version(ix, version);
-  if (rv == (RegVersion*)0) {
-    return (ApiSurface*)0;
-  }
-  var archive: string = reg_fetch(p, ix, rv->version);
-  if (slen(archive) == 0) {
-    verbose(reg_error());
-    return (ApiSurface*)0;
-  }
-  var tmp: string = p->state_dir + "/tmp/api/" + ix->name + "@" + rv->version;
-  if (fs_exists(tmp)) {
-    sys_remove_tree(tmp);
-  }
-  fs_mkdirs(p_dir(tmp));
-  var e: string = reg_extract(archive, rv->sha, tmp, dx_marker_line(ix->name, rv->version, dx_sha(rv), ix->registry));
-  if (slen(e) > 0) {
-    verbose("cannot extract " + ix->name + " " + version + " for its API: " + e);
-    sys_remove_tree(tmp);
-    return (ApiSurface*)0;
-  }
-  var surf: ApiSurface* = api_surface_dir(man_import_dir(reg_manifest(p, ix, rv->version), tmp));
-  sys_remove_tree(tmp);
-  return surf;
-}
-
-// the surface of module at version: .mbuild/deps/<name> when it holds that
-// version, else the archive. both start at the version's import root.
-fn dx_surface(p: Project*, module: string, version: string) -> ApiSurface* {
-  var cur: string = dx_deps_dir(p) + "/" + module;
-  var mk: StrList* = s_fields(reg_marker(cur));
-  var here: bool = !sys_is_link(cur) && mk->len >= 2 && s_eq(sl_get(mk, 0), module) && s_eq(sl_get(mk, 1), version);
-  free(mk);
-  var cx: DxCx* = dx_cx_new(p);
-  var pin: string = dx_pinned(cx, module);
-  free(cx);
-  var ix: RegIndex* = reg_find(p, module, pin, false);
-  g_dx_last_ix = ix;
-  if (!ix->ok || !ix->found) {
-    if (here) {
-      return api_surface_dir(cur);
-    }
-    return (ApiSurface*)0;
-  }
-  if (here) {
-    return api_surface_dir(man_import_dir(reg_manifest(p, ix, version), cur));
-  }
-  return dx_surface_ix(p, ix, version);
 }
 
 export fn deps_api_report(p: Project*, q: ApiQuery*) -> string {
@@ -4270,84 +1899,6 @@ fn dx_next_line(version: string) -> string {
   return "v" + s_int(v.major + 1) + ".0.0";
 }
 
-// publish step 4: the project's surface against the newest earlier
-// version of name in version's line, from the registry directory dir (""
-// = the registry order). "" when nothing breaks (or there is no earlier
-// version), else the error with its help line; added exports with only a
-// patch bump are a warning.
-export fn deps_api_breaks(p: Project*, name: string, version: string, dir: string) -> string {
-  if (!sv_is(version)) {
-    return s_empty();
-  }
-  // a registry directory needs no network: read it even with --offline.
-  var offline: bool = p->opts->offline;
-  if (slen(dir) > 0) {
-    p->opts->offline = false;
-  }
-  var rep: string = dx_api_breaks(p, name, version, dir);
-  p->opts->offline = offline;
-  return rep;
-}
-
-fn dx_api_breaks(p: Project*, name: string, version: string, dir: string) -> string {
-  var ix: RegIndex* = (RegIndex*)0;
-  if (slen(dir) > 0) {
-    ix = reg_index_dir(p, dir, name, true);
-  } else {
-    ix = reg_find(p, name, "", !p->opts->offline);
-  }
-  g_dx_last_ix = ix;
-  if (ix->ok && !ix->found && s_contains(ix->err, "--offline")) {
-    warn("skipped the API break check: the index of " + name + " is not cached and --offline forbids fetching it");
-  }
-  if (!ix->ok || !ix->found) {
-    return s_empty();
-  }
-  // yanked versions count: people may still depend on them.
-  var vs: StrList* = dx_versions(ix, true);
-  var prev: string = "";
-  var i: int64 = 0;
-  while (i < vs->len) {
-    var v: string = sl_get(vs, i);
-    if (sv_cmp(v, version) < 0 && s_eq(sv_line(v), sv_line(version))) {
-      prev = v;
-    }
-    i = i + 1;
-  }
-  free(vs);
-  if (slen(prev) == 0) {
-    return s_empty();
-  }
-  var old: ApiSurface* = dx_surface_ix(p, ix, prev);
-  if (old == (ApiSurface*)0) {
-    warn("cannot compare the API with " + name + " " + prev + " (mbuild -v says why)");
-    return s_empty();
-  }
-  var all: ApiDiff* = api_diff(old, api_surface_dir(man_import_dir(p->man, p->root)));
-  var d: ApiDiff* = api_breaking(all);
-  var n: int64 = d->what->len;
-  var listed: string = api_render(d, sl_new());
-  free(d);
-  if (n == 0) {
-    var a: SemVer = sv_parse(prev);
-    var b: SemVer = sv_parse(version);
-    if (all->what->len > 0 && a.major == b.major && a.minor == b.minor) {
-      warn(name + " " + version + " adds exports with only a patch bump over " + prev + "; consider a minor version");
-    }
-    free(all);
-    return s_empty();
-  }
-  free(all);
-  var shown: string = prev;
-  var rv: RegVersion* = dx_find_version(ix, prev);
-  if (rv != (RegVersion*)0 && rv->yanked) {
-    shown = prev + ", yanked";
-  }
-  return name + " " + version + " breaks the API of " + shown + " (inside line " + sv_line(version) + ", which should not break):\n" + listed + "\n  help: a breaking change needs a new line: publish " + dx_next_line(version) + " (or pass --allow-breaking)";
-}
-
-// Mettle version requirements
-
 // the highest [package] mettle among the selected packages:
 // ["v0.99.0", "needs v1.0.0"], or empty.
 export fn deps_mettle_minimum(ds: DepState*) -> StrList* {
@@ -4376,51 +1927,650 @@ export fn deps_mettle_minimum(ds: DepState*) -> StrList* {
   return l;
 }
 
-// for who = "NAME VERSION": ", or require NAME vX, the newest version that
-// supports Mettle HAVE" (the newest stable version before VERSION, at most
-// 20 manifests read, whose [package] mettle is absent or <= have), or "".
-export fn deps_mettle_fallback(p: Project*, who: string, have: string) -> string {
-  var sp: int64 = s_find_byte(who, 32);
-  if (sp < 0 || !sv_is(have)) {
-    return s_empty();
+// the version `want` names for a package, as written into mbuild.mettle
+fn dx_pick_for_get(p: Project*, name: string, want: string) -> string {
+  var parts: int64 = mp_spec_parts(want);
+  if (parts == 0 && !s_eq(want, "latest")) {
+    dx_fail(name + "@" + want + ": registry packages have versions only (v1.2.0, v1.2, v1, latest)");
   }
-  var module: string = s_sub(who, 0, sp);
-  var version: string = s_from(who, sp + 1);
+  var info: MpInfo* = mp_info(p, name);
+  if (!info->ok) {
+    dx_fail(info->err);
+  }
+  if (!info->found) {
+    dx_fail_hint("the registry has no package named " + name, "look for it with `mbuild search " + name + "`");
+  }
+  if (parts == 3) {
+    if (!sl_has(info->vers, mp_bare(want))) {
+      dx_fail("the registry has no " + name + " " + mp_bare(want) + " (it has " + sl_join(info->vers, ", ") + ")");
+    }
+    return sv_canonical(want);
+  }
+  var v: string = mp_newest(info, want);
+  if (slen(v) == 0) {
+    dx_fail(name + ": the registry has no version " + want + " accepts (it has " + sl_join(info->vers, ", ") + ")");
+  }
+  return sv_canonical(v);
+}
+
+// declares an imported package: at the version mettle.lock already holds
+// (a direct import of an indirect package never moves it), else at the
+// newest. false when the registry has no such package.
+fn dx_add_import(cx: DxCx*, name: string) -> bool {
+  var p: Project* = cx->p;
+  var label: string = s_empty();
+  var lock: MpLock* = mp_lock_read(p->root);
+  var li: int64 = sl_index(lock->names, name);
+  if (li >= 0) {
+    label = sv_canonical(sl_get(lock->vers, li));
+  }
+  free(lock);
+  if (li < 0) {
+    var info: MpInfo* = mp_info(p, name);
+    if (!info->ok) {
+      dx_fail(info->err);
+    }
+    if (!info->found) {
+      note("the registry has no package named " + name);
+      return false;
+    }
+    var v: string = mp_newest(info, "latest");
+    if (slen(v) == 0) {
+      note("the registry has no live version of " + name);
+      return false;
+    }
+    label = sv_canonical(v);
+  }
+  dx_announce("Adding", name, label, label);
+  dx_set_dep(p, name, label);
+  return true;
+}
+
+export fn deps_cmd_get(p: Project*) -> int32 {
+  var args: StrList* = p->opts->rest;
+  if (args->len == 0) {
+    error_msg("usage: mbuild get NAME[@VERSION]...  (VERSION: latest, v1.2.3, v1.2 or v1)");
+    return 2;
+  }
+  dx_refuse_locked(p, "mbuild get");
+  dx_need_mbfile(p);
+  var cx: DxCx* = dx_cx_new(p);
+  defer free(cx);
+  dx_collect_paths(cx);
+  var names: StrList* = sl_new();
+  defer free(names);
+  var labels: StrList* = sl_new();
+  defer free(labels);
+  var i: int64 = 0;
+  while (i < args->len) {
+    var arg: string = s_trim(sl_get(args, i));
+    i = i + 1;
+    var name: string = arg;
+    var want: string = "latest";
+    var at: int64 = s_rfind_byte(arg, 64);
+    if (at >= 0) {
+      name = s_sub(arg, 0, at);
+      if (at + 1 < slen(arg)) {
+        want = s_from(arg, at + 1);
+      }
+    }
+    var d: DepSpec* = man_dep_find(p->man, name);
+    if (d != (DepSpec*)0 && d->pathv) {
+      if (!sv_is(want)) {
+        error_msg("'" + name + "' is a path dependency with a version: give one (" + name + "@v1.2.0)");
+        return 1;
+      }
+      var nd: DepSpec = *d;
+      nd.pver = sv_canonical(want);
+      var k: int64 = 0;
+      while (k < cx->paths->len) {
+        if (s_eq(dx_path_at(cx, k)->key, name)) {
+          dx_check_pathv(p, dx_path_at(cx, k)->man, &nd, p->root);
+        }
+        k = k + 1;
+      }
+      cfg_set_dep(p, name, nd.pver);
+      continue;
+    }
+    if (d != (DepSpec*)0 && slen(d->path) > 0) {
+      error_msg("'" + name + "' is a path dependency; edit its mb_dep_path in mbuild.mettle instead");
+      return 1;
+    }
+    if (d == (DepSpec*)0 && !man_is_package_name(name)) {
+      error_msg("'" + name + "' is not a package name (a lower-case letter, then lower-case letters, digits and '_')");
+      return 1;
+    }
+    var rp: DxRPath* = dx_rpath_find(cx, name);
+    if (rp != (DxRPath*)0 && !rp->local) {
+      error_msg(name + " is replaced by a local path; remove the replacement to choose a version");
+      return 1;
+    }
+    if (rp == (DxRPath*)0 && dx_is_local_module(cx, name)) {
+      error_msg(name + " is this project or one of its path packages");
+      return 1;
+    }
+    sl_push(names, name);
+    sl_push(labels, dx_pick_for_get(p, name, want));
+  }
+  if (names->len == 0) {
+    return 0;
+  }
+  dx_arm(p);
+  var raise: StrList* = sl_new();
+  i = 0;
+  while (i < names->len) {
+    var n: string = sl_get(names, i);
+    var label: string = sl_get(labels, i);
+    i = i + 1;
+    sl_push(raise, n + " " + mp_bare(label));
+    var od: DepSpec* = man_dep_find(p->man, n);
+    if (od == (DepSpec*)0) {
+      dx_announce("Adding", n, label, label);
+      dx_set_dep(p, n, label);
+    } else if (!s_eq(od->version, label)) {
+      dx_announce("Updating", n, od->version + " -> " + label, label);
+      dx_set_dep(p, n, label);
+    }
+  }
+  g_dx_raise = raise;
+  dx_ensure(p, false);
+  g_dx_raise = (StrList*)0;
+  free(raise);
+  dx_disarm();
+  return 0;
+}
+
+// installs everything mettle.lock names, so later builds need no network
+export fn deps_cmd_fetch(p: Project*) -> int32 {
+  var ds: DepState* = dx_ensure(p, true);
+  var n: int64 = 0;
+  var i: int64 = 0;
+  while (i < ds->n) {
+    if (!ds->mods[i].is_path && slen(ds->mods[i].registry) > 0) {
+      n = n + 1;
+    }
+    i = i + 1;
+  }
+  free(ds);
+  status("Fetched", "{n} package(s); builds now need no network");
+  return 0;
+}
+
+// mbuild why NAME
+
+export fn deps_cmd_why(p: Project*) -> int32 {
+  if (p->opts->rest->len != 1) {
+    error_msg("usage: mbuild why NAME  (with two arguments, `mbuild why A B` asks the compiler)");
+    return 2;
+  }
+  var name: string = sl_get(p->opts->rest, 0);
+  var ds: DepState* = deps_ensure(p);
+  var cx: DxCx* = dx_cx_new(p);
+  defer free(cx);
+  dx_collect_paths(cx);
+  var by: StrList* = sl_new();
+  var d: DepSpec* = man_dep_find(p->man, name);
+  if (d != (DepSpec*)0) {
+    if (slen(d->path) > 0) {
+      sl_push(by, "mbuild.mettle (path " + d->path + ")");
+    } else {
+      sl_push(by, "mbuild.mettle (" + d->version + ")");
+    }
+  }
+  var i: int64 = 0;
+  while (i < cx->paths->len) {
+    var pp: DxPath* = dx_path_at(cx, i);
+    i = i + 1;
+    if (pp->man != (Manifest*)0) {
+      var pd: DepSpec* = man_dep_find(pp->man, name);
+      if (pd != (DepSpec*)0) {
+        sl_push(by, "path package " + pp->key + " (" + pd->version + pd->path + ")");
+      }
+    }
+  }
+  var lock: MpLock* = mp_lock_read(p->root);
+  i = 0;
+  while (i < lock->names->len) {
+    var ln: string = sl_get(lock->names, i);
+    var lv: string = sl_get(lock->vers, i);
+    i = i + 1;
+    var need: string = mp_req_version(mp_requires(p->root + "/.mettle/packages/" + ln + "-" + lv), name);
+    if (slen(need) > 0) {
+      sl_push(by, ln + " " + lv + " (" + need + ")");
+    }
+  }
+  free(lock);
+  var at: string = s_empty();
+  i = 0;
+  while (i < ds->n) {
+    if (s_eq(ds->mods[i].module, name)) {
+      at = dx_describe(p, &ds->mods[i]);
+    }
+    i = i + 1;
+  }
+  if (slen(at) == 0 && by->len == 0) {
+    error_msg(name + " is not in the build");
+    return 1;
+  }
+  if (slen(at) > 0) {
+    say(at);
+  }
+  if (by->len > 0) {
+    say("required by:");
+    i = 0;
+    while (i < by->len) {
+      say("  " + sl_get(by, i));
+      i = i + 1;
+    }
+  }
+  var files: StrList* = dx_files_importing(p, cx, name);
+  if (files->len > 0) {
+    say("imported by:");
+    i = 0;
+    while (i < files->len) {
+      var f: string = sl_get(files, i);
+      if (p_has_prefix_dir(f, p->root)) {
+        f = p_rel(p->root, f);
+      }
+      say("  " + f);
+      i = i + 1;
+    }
+  }
+  free(by);
+  free(files);
+  return 0;
+}
+
+// mbuild outdated [NAME]
+
+fn dx_required_by(cx: DxCx*, name: string) -> string {
+  if (man_dep_find(cx->p->man, name) != (DepSpec*)0) {
+    return "mbuild.mettle";
+  }
+  var i: int64 = 0;
+  while (i < cx->paths->len) {
+    var pp: DxPath* = dx_path_at(cx, i);
+    i = i + 1;
+    if (pp->man != (Manifest*)0 && man_dep_find(pp->man, name) != (DepSpec*)0) {
+      return "path package " + pp->key;
+    }
+  }
+  return "indirect";
+}
+
+export fn deps_cmd_outdated(p: Project*) -> int32 {
+  var only: string = s_empty();
+  if (p->opts->rest->len > 0) {
+    only = sl_get(p->opts->rest, 0);
+  }
+  deps_ensure(p);
+  var cx: DxCx* = dx_cx_new(p);
+  defer free(cx);
+  dx_collect_paths(cx);
+  var lock: MpLock* = mp_lock_read(p->root);
+  defer free(lock);
+  if (slen(only) > 0 && !sl_has(lock->names, only)) {
+    error_msg(only + " is not in mettle.lock");
+    return 1;
+  }
+  var cells: StrList* = sl_of("NAME");
+  sl_push(cells, "CURRENT");
+  sl_push(cells, "COMPATIBLE");
+  sl_push(cells, "LATEST");
+  sl_push(cells, "REQUIRED BY");
+  var reports: StrList* = sl_of("");
+  var i: int64 = 0;
+  while (i < lock->names->len) {
+    var name: string = sl_get(lock->names, i);
+    var cur: string = sl_get(lock->vers, i);
+    i = i + 1;
+    if (slen(only) > 0 && !s_eq(name, only)) {
+      continue;
+    }
+    var info: MpInfo* = mp_info(p, name);
+    if (!info->ok) {
+      dx_fail(info->err);
+    }
+    var compat: string = mp_newest(info, "v" + s_int(dx_major(cur)));
+    if (slen(compat) == 0 || sv_cmp(compat, cur) <= 0) {
+      compat = "-";
+    }
+    var top: string = mp_newest(info, "latest");
+    var latest: string = "-";
+    if (slen(top) > 0 && sv_cmp(top, cur) > 0 && dx_major(top) != dx_major(cur)) {
+      latest = top + " (new major)";
+    }
+    sl_push(cells, name);
+    sl_push(cells, cur);
+    sl_push(cells, compat);
+    sl_push(cells, latest);
+    sl_push(cells, dx_required_by(cx, name));
+    var rep: string = s_empty();
+    if (slen(only) > 0) {
+      var to: string = compat;
+      if (s_eq(to, "-") && !s_eq(latest, "-")) {
+        to = top;
+      }
+      if (!s_eq(to, "-")) {
+        var q: ApiQuery* = new ApiQuery;
+        q->module = name;
+        q->from_version = sv_canonical(cur);
+        q->to_version = sv_canonical(to);
+        q->files = (StrList*)0;
+        q->with_added = true;
+        rep = deps_api_report(p, q);
+        free(q);
+      }
+    }
+    sl_push(reports, rep);
+  }
+  var widths: int64* = (int64*)malloc(5 * 8);
+  var c: int64 = 0;
+  while (c < 5) {
+    widths[c] = 0;
+    c = c + 1;
+  }
+  i = 0;
+  while (i < cells->len) {
+    if (slen(sl_get(cells, i)) > widths[i % 5]) {
+      widths[i % 5] = slen(sl_get(cells, i));
+    }
+    i = i + 1;
+  }
+  var row: int64 = 0;
+  while (row * 5 < cells->len) {
+    var b: Buf* = buf_new();
+    c = 0;
+    while (c < 5) {
+      var cell: string = sl_get(cells, row * 5 + c);
+      if (c < 4) {
+        buf_add(b, s_pad_right(cell, widths[c] + 2));
+      } else {
+        buf_add(b, cell);
+      }
+      c = c + 1;
+    }
+    say(s_trim(buf_take(b)));
+    if (slen(sl_get(reports, row)) > 0) {
+      say(sl_get(reports, row));
+    }
+    row = row + 1;
+  }
+  free(widths);
+  free(cells);
+  free(reports);
+  return 0;
+}
+
+// writes the snapshot back and installs what it names again. prints nothing.
+export fn deps_restore(p: Project*, s: DepSnap*) {
+  var armed: DepSnap* = g_dx_guard;
+  g_dx_guard = (DepSnap*)0;
+  dx_snap_write(s);
+  if (fs_is_file(dx_mbfile_path(p))) {
+    var m: Manifest* = cfg_load(p);
+    if (m != (Manifest*)0) {
+      p->man = m;
+    }
+  }
+  var quiet: bool = g_quiet;
+  g_quiet = true;
+  dx_ensure(p, false);
+  g_quiet = quiet;
+  g_dx_guard = armed;
+}
+
+// "compatible" inside one major version (what mettle pkg update moves within), else "major"
+fn dx_kind(from: string, to: string) -> string {
+  if (dx_major(from) == dx_major(to)) {
+    return "compatible";
+  }
+  return "major";
+}
+
+// the live versions after cur up to target, newest first; one major version unless cross
+fn dx_candidates(info: MpInfo*, cur: string, target: string, cross: bool) -> string {
+  var vs: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < info->vers->len) {
+    var v: string = sl_get(info->vers, i);
+    i = i + 1;
+    if (sl_has(info->yanked, v) || sv_cmp(v, cur) <= 0 || sv_cmp(v, target) > 0) {
+      continue;
+    }
+    if (!cross && dx_major(v) != dx_major(cur)) {
+      continue;
+    }
+    sl_push(vs, sv_canonical(v));
+  }
+  var out: string = sl_join(vs, " ");
+  free(vs);
+  return out;
+}
+
+export fn deps_plan_update(p: Project*, r: UpdateReq*) -> UpdatePlan* {
+  var u: UpdatePlan* = new UpdatePlan;
+  u->mods = sl_new();
+  u->froms = sl_new();
+  u->tos = sl_new();
+  u->kinds = sl_new();
+  u->cands = sl_new();
+  u->lines_mods = sl_new();
+  u->lines_vers = sl_new();
+  deps_ensure(p);
+  var cx: DxCx* = dx_cx_new(p);
+  dx_collect_paths(cx);
+  var lock: MpLock* = mp_lock_read(p->root);
+  var only: StrList* = sl_new();
+  var i: int64 = 0;
+  if (r->modules != (StrList*)0) {
+    while (i < r->modules->len) {
+      var name: string = sl_get(r->modules, i);
+      if (man_dep_find(p->man, name) == (DepSpec*)0 && !sl_has(lock->names, name)) {
+        dx_fail(name + " is neither a dependency in mbuild.mettle nor a package in mettle.lock");
+      }
+      sl_push(only, name);
+      i = i + 1;
+    }
+  }
+  var mods: StrList* = sl_new();
+  i = 0;
+  while (i < p->man->ndeps) {
+    var dep: DepSpec* = man_dep(p->man, i);
+    i = i + 1;
+    if (!dx_from_registry(cx, dep) || sl_has(mods, dep->key)) {
+      continue;
+    }
+    if (only->len == 0 || sl_has(only, dep->key)) {
+      sl_push(mods, dep->key);
+    }
+  }
+  i = 0;
+  while (i < lock->names->len) {
+    var lm: string = sl_get(lock->names, i);
+    i = i + 1;
+    if (sl_has(mods, lm)) {
+      continue;
+    }
+    if ((only->len > 0 && sl_has(only, lm)) || (only->len == 0 && r->all)) {
+      sl_push(mods, lm);
+    }
+  }
+  i = 0;
+  while (i < mods->len) {
+    var module: string = sl_get(mods, i);
+    i = i + 1;
+    var li: int64 = sl_index(lock->names, module);
+    if (li < 0) {
+      continue;
+    }
+    var cur: string = sl_get(lock->vers, li);
+    var info: MpInfo* = mp_info(p, module);
+    if (!info->ok) {
+      dx_fail(info->err);
+    }
+    if (!info->found) {
+      continue;
+    }
+    var direct: bool = man_dep_find(p->man, module) != (DepSpec*)0;
+    var target: string = s_empty();
+    if (r->major) {
+      target = mp_newest(info, "latest");
+    } else {
+      target = mp_newest(info, "v" + s_int(dx_major(cur)));
+    }
+    if (slen(target) > 0 && sv_cmp(target, cur) <= 0) {
+      target = s_empty();
+    }
+    if (!direct && !r->all) {
+      // a named indirect package moves only with --all.
+      target = s_empty();
+    }
+    if (slen(target) > 0) {
+      dx_plan_push(
+        u,
+        module,
+        sv_canonical(cur),
+        sv_canonical(target),
+        dx_kind(cur, target),
+        dx_candidates(info, cur, target, r->major)
+      );
+    }
+    var base: string = cur;
+    if (slen(target) > 0) {
+      base = target;
+    }
+    var st: string = mp_newest(info, "latest");
+    if (!r->major && slen(st) > 0 && sv_cmp(st, base) > 0 && dx_major(st) != dx_major(base)) {
+      sl_push(u->lines_mods, module);
+      sl_push(u->lines_vers, sv_canonical(st));
+    }
+  }
+  free(only);
+  free(mods);
+  free(lock);
+  free(cx);
+  return u;
+}
+
+// update: each package at its version (mbuild.mettle gains indirect ones and
+// pins exact ones; a spec like v1 or latest stays), then installed. prints
+// no status lines; an error writes the files back first.
+export fn deps_apply(p: Project*, mods: StrList*, vers: StrList*) -> DepState* {
+  dx_arm(p);
+  var raise: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < mods->len) {
+    var module: string = sl_get(mods, i);
+    var ver: string = sl_get(vers, i);
+    i = i + 1;
+    var sp: int64 = s_find_byte(ver, 32);
+    if (sp > 0) {
+      ver = s_sub(ver, 0, sp);
+    }
+    if (!sv_is(ver)) {
+      continue;
+    }
+    var d: DepSpec* = man_dep_find(p->man, module);
+    if (d == (DepSpec*)0) {
+      dx_set_dep(p, module, sv_canonical(ver));
+    } else if (slen(d->path) == 0 && mp_spec_parts(d->version) == 3 && !s_eq(d->version, sv_canonical(ver))) {
+      dx_set_dep(p, module, sv_canonical(ver));
+    }
+    sl_push(raise, module + " " + mp_bare(ver));
+  }
+  var quiet_was: bool = g_quiet;
+  g_quiet = true;
+  g_dx_raise = raise;
+  var ds: DepState* = dx_ensure(p, false);
+  g_dx_raise = (StrList*)0;
+  g_quiet = quiet_was;
+  free(raise);
+  dx_disarm();
+  return ds;
+}
+
+// the exported surface of module at version: its installed directory, else
+// installed for this under .mbuild/tmp/api; 0 when it cannot be had
+fn dx_surface(p: Project*, module: string, version: string) -> ApiSurface* {
+  var v: string = mp_bare(version);
+  var dir: string = p->root + "/.mettle/packages/" + module + "-" + v;
+  if (fs_is_dir(dir)) {
+    return api_surface_dir(dir);
+  }
+  var err: string = s_empty();
+  var got: string = mp_fetch(p, p->state_dir + "/tmp/api", module, v, &err);
+  if (slen(got) == 0) {
+    verbose("cannot install " + module + " " + v + " for its API: " + err);
+    return (ApiSurface*)0;
+  }
+  return api_surface_dir(got);
+}
+
+// publish: the project's surface against the newest earlier version of name
+// in version's line, from the registry directory dir ("" = the registry
+// mettle pkg reads). "" when nothing breaks (or there is no earlier
+// version), else the error with its help line; added exports with only a
+// patch bump are a warning.
+export fn deps_api_breaks(p: Project*, name: string, version: string, dir: string) -> string {
   if (!sv_is(version)) {
     return s_empty();
   }
-  var cx: DxCx* = dx_cx_new(p);
-  var pin: string = dx_pinned(cx, module);
-  free(cx);
-  var ix: RegIndex* = reg_find(p, module, pin, false);
-  g_dx_last_ix = ix;
-  if (!ix->ok || !ix->found) {
-    return s_empty();
+  var vs: StrList* = (StrList*)0;
+  if (slen(dir) > 0) {
+    vs = reg_versions(dir, name);
+    mp_use_registry(reg_address_of(p, dir));
+  } else {
+    var info: MpInfo* = mp_info(p, name);
+    if (!info->ok || !info->found) {
+      return s_empty();
+    }
+    vs = sl_new();
+    var k: int64 = 0;
+    while (k < info->vers->len) {
+      sl_push(vs, sv_canonical(sl_get(info->vers, k)));
+      k = k + 1;
+    }
   }
-  var vs: StrList* = dx_versions(ix, false);
-  var found: string = "";
-  var looked: int64 = 0;
-  var i: int64 = vs->len - 1;
-  while (i >= 0 && looked < 20 && slen(found) == 0) {
-    var t: string = sl_get(vs, i);
-    i = i - 1;
-    if (sv_cmp(t, version) >= 0 || slen(sv_parse(t).pre) > 0) {
-      continue;
-    }
-    looked = looked + 1;
-    var nm: Manifest* = reg_manifest(p, ix, t);
-    if (nm == (Manifest*)0) {
-      continue;
-    }
-    if (!sv_is(nm->mettle_min) || sv_cmp(nm->mettle_min, have) <= 0) {
-      found = t;
+  var prev: string = s_empty();
+  var i: int64 = 0;
+  while (i < vs->len) {
+    var v: string = sl_get(vs, i);
+    i = i + 1;
+    if (sv_cmp(v, version) < 0 && s_eq(sv_line(v), sv_line(version)) && (slen(prev) == 0 || sv_cmp(v, prev) > 0)) {
+      prev = v;
     }
   }
   free(vs);
-  if (slen(found) == 0) {
+  if (slen(prev) == 0) {
+    mp_use_registry(s_empty());
     return s_empty();
   }
-  return ", or require " + module + " " + found + ", the newest version that supports Mettle " + have;
+  var err: string = s_empty();
+  var got: string = mp_fetch(p, p->state_dir + "/tmp/api", name, prev, &err);
+  mp_use_registry(s_empty());
+  if (slen(got) == 0) {
+    warn("cannot compare the API with " + name + " " + prev + ": " + err);
+    return s_empty();
+  }
+  var all: ApiDiff* = api_diff(api_surface_dir(got), api_surface_dir(man_import_dir(p->man, p->root)));
+  var d: ApiDiff* = api_breaking(all);
+  var n: int64 = d->what->len;
+  var listed: string = api_render(d, sl_new());
+  free(d);
+  if (n == 0) {
+    var a: SemVer = sv_parse(prev);
+    var b: SemVer = sv_parse(version);
+    if (all->what->len > 0 && a.major == b.major && a.minor == b.minor) {
+      warn(name + " " + version + " adds exports with only a patch bump over " + prev + "; consider a minor version");
+    }
+    free(all);
+    return s_empty();
+  }
+  free(all);
+  return name + " " + version + " breaks the API of " + prev + " (inside line " + sv_line(version)
+    + ", which should not break):\n" + listed + "\n  help: a breaking change needs a new line: publish "
+    + dx_next_line(version) + " (or pass --allow-breaking)";
 }
 
 // the whole check for one compiler: "" or the error text (without
@@ -4444,9 +2594,5 @@ export fn deps_mettle_check(p: Project*, ds: DepState*, m: Mettle*) -> string {
   if (slen(need) == 0) {
     return s_empty();
   }
-  var e: string = tc_require_minimum(m, need, who);
-  if (slen(e) == 0) {
-    return e;
-  }
-  return e + deps_mettle_fallback(p, who, tc_version(m));
+  return tc_require_minimum(m, need, who);
 }

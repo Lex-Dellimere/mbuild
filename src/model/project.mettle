@@ -10,7 +10,7 @@ export struct Options {
   verbose: bool;
   quiet: bool;
   offline: bool;      // never touch the network
-  locked: bool;       // fail rather than change mbuild.mettle or mbuild.lock
+  locked: bool;       // fail rather than change mbuild.mettle, mettle.package or mettle.lock
   force: bool;        // ignore every stamp
   release: bool;
   jobs: int64;

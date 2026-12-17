@@ -1,0 +1,362 @@
+// mpkg: runs `mettle pkg`, the compiler's package manager, and reads mettle.package and mettle.lock.
+import "std/mem";
+import "../core/base";
+import "../core/path";
+import "../core/fs";
+import "../core/proc";
+import "../model/semver";
+import "../model/manifest";
+import "../model/project";
+import "../build/toolchain";
+import "registry";
+import "../core/sys_linux" if linux;
+import "../core/sys_windows" if windows;
+
+// mettle.lock
+export struct MpLock {
+  present: bool;
+  roots: StrList*;   // "name 1.2.0", the requirements it was resolved for, sorted
+  names: StrList*;
+  vers: StrList*;    // "1.2.0"
+  shas: StrList*;
+}
+
+// `mettle pkg info NAME`, newest version first
+export struct MpInfo {
+  ok: bool;          // the registry answered
+  found: bool;
+  err: string;
+  desc: string;
+  vers: StrList*;    // "1.2.0"
+  shas: StrList*;
+  yanked: StrList*;  // the yanked versions
+}
+
+var g_mp_names: StrList* = (StrList*)0;
+// a registry address that wins over the project's (publish --to DIR)
+var g_mp_reg: string;
+var g_mp_infos: MpInfo** = (MpInfo**)0;
+var g_mp_cap: int64 = 0;
+
+fn mpx_sl_free(l: StrList*) {
+  free(l->items);
+  free(l);
+}
+
+// "v1.2.0" -> "1.2.0"
+export fn mp_bare(version: string) -> string {
+  var v: string = sv_canonical(version);
+  if (s_starts(v, "v")) {
+    return s_from(v, 1);
+  }
+  return version;
+}
+
+export fn mp_cmd(p: Project*, dir: string) -> Cmd* {
+  var m: Mettle* = tc_select(p, sys_os());
+  var c: Cmd* = tc_cmd(m);
+  cmd_arg(c, "pkg");
+  c->cwd = dir;
+  var reg: string = g_mp_reg;
+  if (slen(reg) == 0) {
+    reg = reg_address(p);
+  }
+  if (slen(reg) > 0) {
+    cmd_env(c, "METTLE_REGISTRY", reg);
+  }
+  return c;
+}
+
+export fn mp_use_registry(address: string) {
+  g_mp_reg = address;
+}
+
+// the output of `mettle pkg ARGS` run in dir, "Error: " taken off its lines
+export fn mp_run(p: Project*, dir: string, args: StrList*) -> Captured {
+  var c: Cmd* = mp_cmd(p, dir);
+  cmd_args(c, args);
+  var r: Captured = proc_capture_all(c);
+  free(c);
+  r.out = s_replace(r.out, "Error: ", "");
+  return r;
+}
+
+export fn mp_lock_read(dir: string) -> MpLock* {
+  var l: MpLock* = new MpLock;
+  l->present = false;
+  l->roots = sl_new();
+  l->names = sl_new();
+  l->vers = sl_new();
+  l->shas = sl_new();
+  var r: FsRead = fs_read(dir + "/mettle.lock");
+  if (!r.ok) {
+    return l;
+  }
+  l->present = true;
+  var lines: StrList* = s_lines(r.data);
+  var i: int64 = 0;
+  while (i < lines->len) {
+    var f: StrList* = s_split(sl_get(lines, i), 9);
+    i = i + 1;
+    if (f->len >= 3 && s_eq(sl_get(f, 0), "require")) {
+      sl_push(l->roots, sl_get(f, 1) + " " + sl_get(f, 2));
+    } else if (f->len >= 4 && s_eq(sl_get(f, 0), "package")) {
+      sl_push(l->names, sl_get(f, 1));
+      sl_push(l->vers, sl_get(f, 2));
+      sl_push(l->shas, sl_get(f, 3));
+    }
+    mpx_sl_free(f);
+  }
+  mpx_sl_free(lines);
+  sl_sort(l->roots);
+  return l;
+}
+
+// the `require` lines of dir/mettle.package as "name 1.2.0"
+export fn mp_requires(dir: string) -> StrList* {
+  var out: StrList* = sl_new();
+  var r: FsRead = fs_read(dir + "/mettle.package");
+  if (!r.ok) {
+    return out;
+  }
+  var lines: StrList* = s_lines(r.data);
+  var i: int64 = 0;
+  while (i < lines->len) {
+    var t: string = s_trim(sl_get(lines, i));
+    i = i + 1;
+    var eq: int64 = s_find_byte(t, 61);
+    if (eq < 0 || !s_eq(s_trim(s_sub(t, 0, eq)), "require")) {
+      continue;
+    }
+    var f: StrList* = s_fields(s_from(t, eq + 1));
+    if (f->len == 2) {
+      sl_push(out, sl_get(f, 0) + " " + sl_get(f, 1));
+    }
+    mpx_sl_free(f);
+  }
+  mpx_sl_free(lines);
+  sl_sort(out);
+  return out;
+}
+
+// the version required of name in a list of "name 1.2.0", "" when none
+export fn mp_req_version(reqs: StrList*, name: string) -> string {
+  var pre: string = name + " ";
+  var i: int64 = 0;
+  while (i < reqs->len) {
+    if (s_starts(sl_get(reqs, i), pre)) {
+      return s_from(sl_get(reqs, i), slen(pre));
+    }
+    i = i + 1;
+  }
+  return s_empty();
+}
+
+fn mpx_meta(m: Manifest*, key: string) -> string {
+  var pre: string = key + "=";
+  var i: int64 = 0;
+  while (m->meta != (StrList*)0 && i < m->meta->len) {
+    if (s_starts(sl_get(m->meta, i), pre)) {
+      return s_trim(s_replace(s_from(sl_get(m->meta, i), slen(pre)), "\n", " "));
+    }
+    i = i + 1;
+  }
+  return s_empty();
+}
+
+// mettle.package for a package with manifest m and requirements reqs ("name 1.2.0")
+export fn mp_package_text(m: Manifest*, reqs: StrList*) -> string {
+  var b: Buf* = buf_new();
+  buf_line(b, "# mbuild writes this file from mbuild.mettle");
+  if (m != (Manifest*)0) {
+    if (man_is_package_name(m->name)) {
+      buf_line(b, "name = " + m->name);
+    }
+    if (sv_is(m->version)) {
+      buf_line(b, "version = " + mp_bare(m->version));
+    }
+    var keys: StrList* = sl_of("description");
+    sl_push(keys, "license");
+    sl_push(keys, "repository");
+    var i: int64 = 0;
+    while (i < keys->len) {
+      var v: string = mpx_meta(m, sl_get(keys, i));
+      var key: string = sl_get(keys, i);
+      if (s_eq(key, "repository")) {
+        key = "source";
+      }
+      if (slen(v) > 0) {
+        buf_line(b, key + " = " + v);
+      }
+      i = i + 1;
+    }
+    mpx_sl_free(keys);
+    if (slen(m->mettle_min) > 0) {
+      buf_line(b, "compiler = " + mp_bare(m->mettle_min));
+    }
+  }
+  var sorted: StrList* = sl_copy(reqs);
+  sl_sort(sorted);
+  var k: int64 = 0;
+  while (k < sorted->len) {
+    buf_line(b, "require = " + sl_get(sorted, k));
+    k = k + 1;
+  }
+  mpx_sl_free(sorted);
+  return buf_take(b);
+}
+
+fn mpx_info_put(name: string, info: MpInfo*) {
+  if (g_mp_names == (StrList*)0) {
+    g_mp_names = sl_new();
+  }
+  if (g_mp_names->len >= g_mp_cap) {
+    var nc: int64 = g_mp_cap * 2;
+    if (nc < 8) {
+      nc = 8;
+    }
+    g_mp_infos = (MpInfo**)realloc(g_mp_infos, nc * 8);
+    g_mp_cap = nc;
+  }
+  g_mp_infos[g_mp_names->len] = info;
+  sl_push(g_mp_names, name);
+}
+
+// what the registry has of name; asked once per command
+export fn mp_info(p: Project*, name: string) -> MpInfo* {
+  if (g_mp_names != (StrList*)0) {
+    var at: int64 = sl_index(g_mp_names, name);
+    if (at >= 0) {
+      return g_mp_infos[at];
+    }
+  }
+  var info: MpInfo* = new MpInfo;
+  info->ok = false;
+  info->found = false;
+  info->err = s_empty();
+  info->desc = s_empty();
+  info->vers = sl_new();
+  info->shas = sl_new();
+  info->yanked = sl_new();
+  var args: StrList* = sl_of("info");
+  sl_push(args, name);
+  var r: Captured = mp_run(p, p->root, args);
+  mpx_sl_free(args);
+  if (r.code != 0) {
+    if (s_contains(r.out, "has no package named")) {
+      info->ok = true;
+    } else {
+      info->err = s_trim(r.out);
+    }
+    mpx_info_put(name, info);
+    return info;
+  }
+  info->ok = true;
+  info->found = true;
+  var lines: StrList* = s_lines(r.out);
+  if (lines->len > 1) {
+    info->desc = s_trim(sl_get(lines, 1));
+  }
+  var i: int64 = 2;
+  while (i < lines->len) {
+    var l: string = sl_get(lines, i);
+    i = i + 1;
+    if (slen(l) == 0 || s_byte(l, 0) == 32) {
+      continue;
+    }
+    var f: StrList* = s_fields(l);
+    if (f->len >= 2 && sv_is(sl_get(f, 0))) {
+      sl_push(info->vers, sl_get(f, 0));
+      sl_push(info->shas, sl_get(f, 1));
+      if (f->len >= 3 && s_eq(sl_get(f, 2), "yanked")) {
+        sl_push(info->yanked, sl_get(f, 0));
+      }
+    }
+    mpx_sl_free(f);
+  }
+  mpx_sl_free(lines);
+  mpx_info_put(name, info);
+  return info;
+}
+
+// the parts a version spec names: "v1" 1, "v1.2" 2, "v1.2.3" 3, anything else 0
+export fn mp_spec_parts(spec: string) -> int64 {
+  var s: string = spec;
+  if (s_starts(s, "v")) {
+    s = s_from(s, 1);
+  }
+  var parts: StrList* = s_split(s, 46);
+  var n: int64 = parts->len;
+  var i: int64 = 0;
+  while (i < parts->len) {
+    if (!s_is_int(sl_get(parts, i))) {
+      n = 0;
+    }
+    i = i + 1;
+  }
+  mpx_sl_free(parts);
+  if (n > 3) {
+    return 0;
+  }
+  return n;
+}
+
+// true when version ("1.2.0") is one spec accepts: latest any, v1 any 1.x.y,
+// v1.2 any 1.2.y, v1.2.3 any 1.x.y from 1.2.3 on (one major version, as mettle pkg)
+export fn mp_spec_accepts(spec: string, version: string) -> bool {
+  if (s_eq(spec, "latest")) {
+    return sv_is(version);
+  }
+  var w: SemVer = sv_parse(spec);
+  var v: SemVer = sv_parse(version);
+  if (!w.ok || !v.ok || w.major != v.major) {
+    return false;
+  }
+  var n: int64 = mp_spec_parts(spec);
+  if (n == 2) {
+    return w.minor == v.minor;
+  }
+  if (n == 3) {
+    return sv_cmp(version, spec) >= 0;
+  }
+  return true;
+}
+
+// the newest live version spec accepts, "" when none
+export fn mp_newest(info: MpInfo*, spec: string) -> string {
+  var best: string = s_empty();
+  var i: int64 = 0;
+  while (i < info->vers->len) {
+    var v: string = sl_get(info->vers, i);
+    i = i + 1;
+    if (sl_has(info->yanked, v) || !mp_spec_accepts(spec, v)) {
+      continue;
+    }
+    if (slen(best) == 0 || sv_cmp(v, best) > 0) {
+      best = v;
+    }
+  }
+  return best;
+}
+
+// name at version, installed through a project of its own under base;
+// the package's directory, "" (with the reason in err) when it failed
+export fn mp_fetch(p: Project*, base: string, name: string, version: string, err: string*) -> string {
+  var v: string = mp_bare(version);
+  var dir: string = base + "/" + name + "-" + v;
+  var pkg: string = dir + "/.mettle/packages/" + name + "-" + v;
+  if (fs_is_dir(pkg) && fs_is_file(dir + "/mettle.lock")) {
+    return pkg;
+  }
+  fs_mkdirs(dir);
+  if (!fs_write(dir + "/mettle.package", "require = " + name + " " + v + "\n")) {
+    *err = "cannot write " + dir + "/mettle.package";
+    return s_empty();
+  }
+  var r: Captured = mp_run(p, dir, sl_of("install"));
+  if (r.code != 0 || !fs_is_dir(pkg)) {
+    *err = s_trim(r.out);
+    return s_empty();
+  }
+  return pkg;
+}

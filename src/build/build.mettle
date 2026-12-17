@@ -14,6 +14,8 @@ import "../model/project";
 import "graph";
 import "../pkg/deps";
 import "../pkg/registry";
+import "../pkg/mpkg";
+import "../pkg/search";
 import "../pkg/api";
 import "../core/sha256";
 import "../config/mbfile";
@@ -7072,28 +7074,16 @@ fn bx_take_flag(p: Project*, name: string) -> bool {
   return found;
 }
 
-// "name version" for each package in mbuild.lock
+// "name v1.2.0" for each package in mettle.lock
 fn bx_lock_map(p: Project*) -> StrList* {
   var l: StrList* = sl_new();
-  var r: FsRead = fs_read(p->root + "/mbuild.lock");
-  if (!r.ok) {
-    return l;
-  }
-  var lines: StrList* = s_lines(r.data);
+  var lock: MpLock* = mp_lock_read(p->root);
   var i: int64 = 0;
-  while (i < lines->len) {
-    var line: string = sl_get(lines, i);
+  while (i < lock->names->len) {
+    sl_push(l, sl_get(lock->names, i) + " " + sv_canonical(sl_get(lock->vers, i)));
     i = i + 1;
-    if (s_starts(line, "#")) {
-      continue;
-    }
-    var f: StrList* = s_fields(line);
-    if (f->len >= 2 && man_is_package_name(sl_get(f, 0))) {
-      sl_push(l, sl_get(f, 0) + " " + sl_get(f, 1));
-    }
-    free(f);
   }
-  free(lines);
+  free(lock);
   return l;
 }
 
@@ -7109,7 +7099,7 @@ fn bx_lock_ver(l: StrList*, module: string) -> string {
   return s_empty();
 }
 
-// true when mbuild.mettle, mbuild.lock or the local lock differ from the snapshot
+// true when mbuild.mettle, mbuild.local.mettle, mettle.package or mettle.lock differ from the snapshot
 fn bx_snap_changed(s: DepSnap*) -> bool {
   var i: int64 = 0;
   while (i < s->files->len) {
@@ -7129,7 +7119,7 @@ fn bx_restore(p: Project*, snap: DepSnap*) {
 }
 
 fn bx_say_restored() {
-  err_line("  Restored mbuild.mettle and mbuild.lock");
+  err_line("  Restored mbuild.mettle, mettle.package and mettle.lock");
 }
 
 fn bx_print_errors(v: BxVerify*) {
@@ -8005,44 +7995,38 @@ fn bx_init_cmds() {
   bx_ex("mbuild clean", "build/ and .mbuild/{{cache,stamps,tmp}");
   bx_ex("mbuild clean --all", "all of .mbuild/ too");
   bx_group("dependencies");
-  bx_def("search", "find packages in the registries", "mbuild search [TEXT]", "dependencies.md");
+  bx_def("search", "find packages in the registry", "mbuild search [TEXT]", "dependencies.md");
   bx_ex("mbuild search", "every package");
-  bx_ex("mbuild search json", "by name, description or exported function");
-  bx_fl("-q", "names only");
-  bx_note("one block per package, sorted by name: `NAME VERSION  DESCRIPTION`, then `fns:` the exported function names of that version (`fns: unknown (why)` when its archive can't be read).");
-  bx_note("VERSION is the newest that isn't yanked; the same name in two registries is shown for each, with `(registry NAME)`.");
-  bx_note("TEXT matches the name, the description or a function name, in any case.");
+  bx_ex("mbuild search json", "by name or description");
+  bx_note("runs `mettle pkg search`: one line per package, `NAME VERSION DESCRIPTION`.");
   bx_note("to learn one package from a hit: `mbuild info NAME` gives its signatures, comments and README.");
-  bx_note("with no compiler to read mbuild.mettle, the project's own registries are skipped (a note says so) and MBUILD_REGISTRY or the default is searched.");
   bx_def("info", "show a package: README, versions, dependencies and API", "mbuild info PKG[@VERSION] [--readme]", "dependencies.md");
   bx_ex("mbuild info hmac", "the newest version: description, README intro, versions, every function");
   bx_ex("mbuild info hmac@v1.0.0 --readme", "that version's whole README.md");
   bx_ex("mbuild info .", "this project the same way; also the name of an mb_dep_path dependency");
   bx_fl("--readme", "print README.md as is (without one: the exported functions)");
-  bx_fl("--offline", "use the download cache");
   bx_note("top to bottom: `NAME VERSION` (marked yanked when it is), the description, the first paragraph of the README.md after its title, then License, Source, Authors,");
-  bx_note("Registry, Docs (the registry's page for the package, Mettle registries only), Versions (newest first, yanked ones marked), Path (. or a path dependency),");
+  bx_note("Registry, Versions (newest first, yanked ones marked), Path (. or a path dependency), Requires,");
   bx_note("Dependencies (what that version requires), and Functions: every exported fn, file by file, as `fn name(params) -> type`, with the `//` or `///` lines directly above it.");
-  bx_note("VERSION is the newest stable one that isn't yanked; `@v1.2.0` or `@1.2.0` picks one, `@v1` the newest in that line.");
-  bx_note("the archive is fetched and checked like `get` does, or read from the download cache with --offline; a path package is read from its directory.");
-  bx_note("with no compiler, the project's own registries are skipped (a note says so); `.` and path dependencies need mbuild.mettle read.");
+  bx_note("VERSION is the newest that isn't yanked; `@v1.2.0` or `@1.2.0` picks one, `@v1` the newest in that major version.");
+  bx_note("mettle pkg installs the version under $MBUILD_HOME/info; a path package is read from its directory.");
   bx_def("get", "add or upgrade a dependency", "mbuild get NAME[@VERSION]... [--test] [--no-verify]", "dependencies.md");
   bx_ex("mbuild get strutil", "the newest version");
   bx_ex("mbuild get strutil@v1.2.0", "");
   bx_ex("mbuild get strutil --test", "the tests must pass too");
   bx_fl("--test", "the tests must pass too");
   bx_fl("--no-verify", "take it even when the code breaks");
-  bx_note("every bin must still compile for every target, or mbuild.mettle and mbuild.lock are put back.");
+  bx_note("mettle pkg installs it. every bin must still compile for every target, or mbuild.mettle, mettle.package and mettle.lock are put back.");
   bx_def("remove", "drop a dependency", "mbuild remove NAME... [--no-verify]", "dependencies.md");
   bx_ex("mbuild remove strutil", "");
   bx_fl("--no-verify", "drop it even when the code breaks");
   bx_note("the project must still compile, or both files are put back.");
   bx_def("update", "move dependencies forward, verified", "mbuild update [NAME...] [--all] [--major] [--dry-run]", "dependencies.md");
-  bx_ex("mbuild update", "the newest in each line");
+  bx_ex("mbuild update", "the newest in each major version");
   bx_ex("mbuild update --dry-run", "the plan and the API changes");
   bx_ex("mbuild update --major strutil", "across a major version");
   bx_fl("--all", "transitive ones too");
-  bx_fl("--major", "the newest overall, not only in the line");
+  bx_fl("--major", "the newest overall, not only in the major version");
   bx_fl("--dry-run", "show the plan, change nothing");
   bx_fl("--test", "the tests must pass too");
   bx_fl("--no-verify", "take the newest even when the code breaks");
@@ -8059,16 +8043,11 @@ fn bx_init_cmds() {
   bx_def("outdated", "show newer dependency versions", "mbuild outdated [NAME]", "dependencies.md");
   bx_ex("mbuild outdated", "");
   bx_ex("mbuild outdated strutil", "one package and its API changes");
-  bx_def("fetch", "download everything the lock names", "mbuild fetch", "dependencies.md");
-  bx_ex("mbuild fetch", "");
-  bx_ex("mbuild build --offline", "later, with no network");
-  bx_def("vendor", "copy dependencies into vendor/", "mbuild vendor [--remove]", "dependencies.md");
-  bx_ex("mbuild vendor", "");
-  bx_ex("mbuild vendor --remove", "");
-  bx_note("while vendor/ matches mbuild.lock, builds use it and touch no registry.");
+  bx_def("fetch", "install everything mettle.lock names", "mbuild fetch", "dependencies.md");
+  bx_ex("mbuild fetch", "runs `mettle pkg install`, which checks every package against the lock");
   bx_group("packages");
   bx_def("publish", "put this package in a registry", "mbuild publish [--to DIR | --registry NAME] [--dry-run] [--with-path-deps]", "dependencies.md");
-  bx_ex("mbuild publish --dry-run", "the files and the manifest");
+  bx_ex("mbuild publish --dry-run", "the files and the mettle.package");
   bx_ex("mbuild publish --to ../registry", "");
   bx_fl("--to DIR", "the registry directory");
   bx_fl("--registry NAME", "a configured registry's local path");
@@ -8076,13 +8055,13 @@ fn bx_init_cmds() {
   bx_fl("--allow-breaking", "publish API breaks in the same line");
   bx_fl("--no-verify", "skip the verify build");
   bx_fl("--with-path-deps", "publish its mb_dep_path_v packages first");
-  bx_note("checks the version, init.rules and the API against the last version in its line. you upload the directory.");
+  bx_note("checks the version, init.rules and the API against the last version in its line, packs with `mettle pkg pack`, and writes the release into the registry. you upload the directory.");
   bx_def("yank", "mark a published version as yanked", "mbuild yank NAME@VERSION --to DIR [--undo]", "dependencies.md");
   bx_ex("mbuild yank strutil@v1.2.0 --to ../registry", "");
   bx_ex("mbuild yank strutil@v1.2.0 --to ../registry --undo", "");
-  bx_note("existing locks keep a yanked version; new ones never pick it.");
-  bx_def("registry", "create a registry directory", "mbuild registry init DIR [--name NAME]", "dependencies.md");
-  bx_ex("mbuild registry init ../registry", "registry.toml, index/ and pkg/");
+  bx_note("mettle pkg installs a yanked version a project already requires, with a warning; it never picks one.");
+  bx_def("registry", "create a registry directory", "mbuild registry init DIR", "dependencies.md");
+  bx_ex("mbuild registry init ../registry", "v1/index.txt, v1/packages/ and v1/archives/, the files mettle pkg reads");
   bx_def("agents", "show dependencies' AGENT.rules", "mbuild agents [NAME] [--all]", "packages.md");
   bx_ex("mbuild agents", "direct dependencies");
   bx_ex("mbuild agents strutil", "");
@@ -8189,7 +8168,7 @@ fn bx_global_rows(l: StrList*, r: StrList*) {
   sl_push(l, "-j, --jobs N");    sl_push(r, "parallel compiles");
   sl_push(l, "--force");         sl_push(r, "ignore every up-to-date stamp");
   sl_push(l, "--offline");       sl_push(r, "never touch the network");
-  sl_push(l, "--locked");        sl_push(r, "fail rather than change mbuild.mettle or mbuild.lock");
+  sl_push(l, "--locked");        sl_push(r, "fail rather than change mbuild.mettle, mettle.package or mettle.lock");
   sl_push(l, "--mettle PATH");   sl_push(r, "the compiler for the host target");
   sl_push(l, "--set KEY=VALUE"); sl_push(r, "a typed build setting (repeatable)");
   sl_push(l, "--flag ARG");      sl_push(r, "a raw compiler flag (repeatable)");
@@ -8515,20 +8494,23 @@ export fn build_cmd_completion(o: Options*) -> int32 {
   return 0;
 }
 
-// the package names in the cached indexes of every registry
+// the package names `mettle pkg search` lists
 fn bx_complete_packages(p: Project*, out: StrList*) {
-  var regs: RegList* = reg_list(p);
-  defer free(regs);
-  var r: int64 = 0;
-  while (r < regs->names->len) {
-    var all: RegAll* = reg_all(p, sl_get(regs->names, r), false);
-    r = r + 1;
-    var k: int64 = 0;
-    while (all->ok && k < all->n) {
-      sl_add_uniq(out, all->ixs[k]->name);
-      k = k + 1;
-    }
+  var r: Captured = mp_run(p, p->root, sl_of("search"));
+  if (r.code != 0) {
+    return;
   }
+  var lines: StrList* = s_lines(r.out);
+  var i: int64 = 0;
+  while (i < lines->len) {
+    var f: StrList* = s_fields(sl_get(lines, i));
+    if (f->len >= 2 && man_is_package_name(sl_get(f, 0))) {
+      sl_add_uniq(out, sl_get(f, 0));
+    }
+    free(f);
+    i = i + 1;
+  }
+  free(lines);
 }
 
 // the candidates of one kind (build_complete)
@@ -8643,22 +8625,13 @@ fn bx_abs_dir(arg: string) -> string {
 // "default") when it has a path or file:// URL
 fn bx_registry_dir(p: Project*, to: string, registry: string) -> string {
   if (slen(to) > 0) {
-    var td: string = bx_abs_dir(to);
-    var tw: string = reg_write_refusal(p, p_base(td), td);
-    if (slen(tw) > 0) {
-      fail(tw);
-    }
-    return td;
+    return bx_abs_dir(to);
   }
   var name: string = registry;
   if (slen(name) == 0) {
     name = "default";
   }
   var dir: string = reg_dir_of(p, name);
-  var why: string = reg_write_refusal(p, name, dir);
-  if (slen(why) > 0) {
-    fail(why);
-  }
   if (slen(dir) == 0) {
     fail("registry " + name + " is served over https; publish into a local copy of it with --to DIR and upload that");
   }
@@ -8667,23 +8640,7 @@ fn bx_registry_dir(p: Project*, to: string, registry: string) -> string {
 
 // the versions in the index of name in a registry directory, yanked ones too
 fn bx_index_versions(dir: string, name: string) -> StrList* {
-  var vers: StrList* = sl_new();
-  var rd: FsRead = fs_read(dir + "/index/" + name);
-  if (!rd.ok) {
-    return vers;
-  }
-  var lines: StrList* = s_lines(rd.data);
-  var i: int64 = 0;
-  while (i < lines->len) {
-    var f: StrList* = s_fields(sl_get(lines, i));
-    i = i + 1;
-    if (f->len > 0 && !s_starts(sl_get(f, 0), "#") && sv_is(sl_get(f, 0))) {
-      sl_push(vers, sv_canonical(sl_get(f, 0)));
-    }
-    free(f);
-  }
-  free(lines);
-  return vers;
+  return reg_versions(dir, name);
 }
 
 fn bx_size_text(n: int64) -> string {
@@ -8717,7 +8674,7 @@ fn bx_pub_walk(root: string, rel: string, out: StrList*) {
       if (s_starts(f, ".")) {
         continue;
       }
-      if (slen(rel) == 0 && (s_eq(f, "mbuild.lock") || s_eq(f, "mbuild.local.mettle") || s_eq(f, "mettle.deps"))) {
+      if (slen(rel) == 0 && (s_eq(f, "mettle.lock") || s_eq(f, "mettle.package") || s_eq(f, "mbuild.lock") || s_eq(f, "mbuild.local.mettle") || s_eq(f, "mettle.deps"))) {
         continue;
       }
       if (slen(rel) > 0) {
@@ -8903,6 +8860,27 @@ fn bx_pub_manifest(p: Project*, pins: StrList*) -> string {
   }
   free(lines);
   return buf_take(b);
+}
+
+// where a published file goes: files of the import root move to the package's
+// root, where mettle pkg maps the package
+fn bx_pub_place(m: Manifest*, rel: string) -> string {
+  var root: string = m->import_root;
+  if (slen(root) > 0 && s_starts(rel, root + "/")) {
+    return s_from(rel, slen(root) + 1);
+  }
+  return rel;
+}
+
+fn bx_pub_has_registry_deps(m: Manifest*) -> bool {
+  var i: int64 = 0;
+  while (i < m->ndeps) {
+    if (slen(man_dep(m, i)->path) == 0) {
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
 }
 
 // mbuild publish [--to DIR] [--registry NAME] [--dry-run] [--allow-breaking] [--no-verify]
@@ -9252,8 +9230,8 @@ export fn build_cmd_publish(p: Project*) -> int32 {
   var name: string = m->name;
   var version: string = sv_canonical(m->version);
   var dir: string = bx_registry_dir(p, to, registry);
-  if (!fs_is_file(dir + "/registry.toml")) {
-    fail_hint(dir + " is not a registry (no registry.toml)", "make one with `mbuild registry init " + bx_show(dir) + "`");
+  if (!reg_is_registry(dir)) {
+    fail_hint(dir + " is not a registry (no v1/index.txt)", "make one with `mbuild registry init " + bx_show(dir) + "`");
   }
   var vers: StrList* = bx_index_versions(dir, name);
   defer free(vers);
@@ -9313,16 +9291,37 @@ export fn build_cmd_publish(p: Project*) -> int32 {
     }
     bx_free_verify(v);
   }
+  var desc: string = sr_meta(m, "description");
+  if (slen(desc) == 0 || slen(sr_meta(m, "license")) == 0) {
+    fail_hint(
+      "a published package needs a description and a license",
+      "mb_meta(\"description\", \"...\"); and mb_meta(\"license\", \"MIT\"); in fn project() of mbuild.mettle"
+    );
+  }
+  var reqs: StrList* = sl_new();
+  defer free(reqs);
+  if (bx_pub_has_registry_deps(m)) {
+    deps_ensure(p);
+    sl_extend(reqs, mp_requires(p->root));
+  }
+  i = 0;
+  while (i < pins->len) {
+    var pin: string = sl_get(pins, i);
+    var peq: int64 = s_find_byte(pin, 61);
+    sl_push(reqs, s_sub(pin, 0, peq) + " " + mp_bare(s_from(pin, peq + 1)));
+    i = i + 1;
+  }
   var files: StrList* = bx_pub_files(p);
-  var manifest: string = bx_pub_manifest(p, pins);
-  var stage: string = p->state_dir + "/tmp/publish";
+  defer free(files);
+  var manifest: string = mp_package_text(m, reqs);
+  var stage: string = p->state_dir + "/tmp/publish/" + name;
   sys_remove_tree(stage);
   var total: int64 = 0;
   i = 0;
   while (i < files->len) {
     var rel: string = sl_get(files, i);
     var src: string = p->root + "/" + rel;
-    var dst: string = stage + "/" + rel;
+    var dst: string = stage + "/" + bx_pub_place(m, rel);
     fs_mkdirs(p_dir(dst));
     if (s_eq(rel, "AGENT.rules")) {
       var rd: FsRead = fs_read(src);
@@ -9335,7 +9334,9 @@ export fn build_cmd_publish(p: Project*) -> int32 {
     total = total + sys_stat(dst).size;
     i = i + 1;
   }
-  fs_write(p->state_dir + "/tmp/publish.list", sl_join(files, "\n") + "\n");
+  if (!fs_write(stage + "/mettle.package", manifest)) {
+    fail("cannot stage mettle.package");
+  }
   var nfiles: string = s_int(files->len) + " files";
   if (files->len == 1) {
     nfiles = "1 file";
@@ -9350,24 +9351,55 @@ export fn build_cmd_publish(p: Project*) -> int32 {
       i = i + 1;
     }
     say("");
-    say("manifest:");
+    say("mettle.package:");
     print(manifest);
     return 0;
   }
-  var r: RegPublish* = new RegPublish;
+  var tar: string = p->state_dir + "/tmp/publish/" + name + ".tar";
+  var pargs: StrList* = sl_of("pack");
+  sl_push(pargs, stage);
+  sl_push(pargs, "-o");
+  sl_push(pargs, tar);
+  var pr: Captured = mp_run(p, p->root, pargs);
+  free(pargs);
+  if (pr.code != 0) {
+    fail("mettle pkg pack: " + s_trim(pr.out));
+  }
+  var r: RegRelease* = new RegRelease;
   r->dir = dir;
   r->name = name;
-  r->version = version;
-  r->root = stage;
-  r->files = files;
-  r->manifest_text = manifest;
-  r->dry_run = false;
-  var err: string = reg_publish(r);
+  r->version = mp_bare(version);
+  r->desc = desc;
+  r->archive = tar;
+  r->sha = s_empty();
+  r->size = s_empty();
+  r->compiler = m->mettle_min;
+  r->requires = sl_new();
+  var plines: StrList* = s_lines(pr.out);
+  i = 0;
+  while (i < plines->len) {
+    var pl: string = s_trim(sl_get(plines, i));
+    if (s_starts(pl, "sha256 ")) {
+      r->sha = s_from(pl, 7);
+    } else if (s_starts(pl, "size ")) {
+      r->size = s_from(pl, 5);
+    }
+    i = i + 1;
+  }
+  free(plines);
+  i = 0;
+  while (i < reqs->len) {
+    sl_push(r->requires, s_replace(sl_get(reqs, i), " ", "@"));
+    i = i + 1;
+  }
+  sl_sort(r->requires);
+  var err: string = reg_add(r);
+  var sha: string = r->sha;
   free(r);
+  sys_remove_file(tar);
   if (slen(err) > 0) {
     fail(err);
   }
-  var sha: string = sha_file(dir + "/pkg/" + name + "/" + name + "-" + version + ".tar.gz");
   if (slen(sha) > 8) {
     sha = s_sub(sha, 0, 8);
   }
@@ -9412,22 +9444,18 @@ export fn build_cmd_yank(p: Project*) -> int32 {
   return 0;
 }
 
-// mbuild registry init DIR [--name NAME]
+// mbuild registry init DIR
 export fn build_cmd_registry(p: Project*) -> int32 {
-  var name: string = bx_take_opt(p, "--name");
   var args: StrList* = bx_positional(p->opts->rest);
   defer free(args);
   if (args->len != 2 || !s_eq(sl_get(args, 0), "init")) {
-    fail_hint("mbuild registry takes `init DIR`", "mbuild registry init DIR [--name NAME]");
+    fail_hint("mbuild registry takes `init DIR`", "mbuild registry init DIR");
   }
   var dir: string = bx_abs_dir(sl_get(args, 1));
-  if (slen(name) == 0) {
-    name = p_base(dir);
-  }
-  var err: string = reg_init_dir(dir, name);
+  var err: string = reg_init_dir(dir);
   if (slen(err) > 0) {
     fail(err);
   }
-  status("Created", "registry " + name + " in " + dir);
+  status("Created", "registry in " + dir);
   return 0;
 }

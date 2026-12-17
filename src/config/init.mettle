@@ -10,6 +10,7 @@ import "../model/semver";
 import "../model/manifest";
 import "../model/project";
 import "../pkg/registry";
+import "../pkg/mpkg";
 import "../build/scan";
 import "../build/graph";
 import "../build/toolchain";
@@ -280,29 +281,7 @@ fn inx_ident(dir: string, name: string*, version: string*) {
   }
 }
 
-fn inx_marker_for(name: string, version: string, rv: RegVersion*, registry: string) -> string {
-  var sha: string = rv->sha;
-  if (!s_starts(sha, "sha256:")) {
-    sha = "sha256:" + sha;
-  }
-  return name + " " + version + " " + sha + " " + registry;
-}
-
-// the newest version that is not yanked, stable before pre-releases.
-fn inx_newest(ix: RegIndex*) -> string {
-  var vs: StrList* = sl_new();
-  defer free(vs);
-  var i: int64 = 0;
-  while (i < ix->n) {
-    if (!ix->versions[i].yanked) {
-      sl_push(vs, ix->versions[i].version);
-    }
-    i = i + 1;
-  }
-  return sv_max(vs);
-}
-
-// fetches a registry package into $MBUILD_HOME/init/NAME@VERSION, or takes a path.
+// installs a registry package under $MBUILD_HOME/init through mettle pkg, or takes a path.
 fn inx_source(p: Project*, from: string, registry: string, src: InxSrc*) -> bool {
   src->is_path = inx_is_path_ref(from);
   if (src->is_path) {
@@ -334,44 +313,46 @@ fn inx_source(p: Project*, from: string, registry: string, src: InxSrc*) -> bool
   if (!man_is_package_name(name)) {
     return inx_err("`" + from + "` is neither a package name nor a path", "a path starts with ./ or contains /");
   }
-  var ix: RegIndex* = reg_find(p, name, registry, true);
-  defer free(ix);
-  if (!ix->ok) {
-    return inx_err(reg_error(), "");
+  if (slen(registry) > 0) {
+    var addr: string = reg_address_named(p, registry);
+    if (slen(addr) == 0) {
+      return inx_err(reg_error(), "");
+    }
+    mp_use_registry(addr);
   }
-  if (!ix->found) {
-    return inx_err("no package " + name + " in the registries", "");
+  var info: MpInfo* = mp_info(p, name);
+  if (!info->ok) {
+    mp_use_registry(s_empty());
+    return inx_err(info->err, "");
+  }
+  if (!info->found) {
+    mp_use_registry(s_empty());
+    return inx_err("the registry has no package named " + name, "");
   }
   if (slen(want) == 0) {
-    want = inx_newest(ix);
+    want = mp_newest(info, "latest");
     if (slen(want) == 0) {
+      mp_use_registry(s_empty());
       return inx_err(name + " has no version that is not yanked", "");
     }
   }
-  var rv: RegVersion* = reg_version(ix, want);
-  if (rv == (RegVersion*)0) {
-    return inx_err(name + " has no version " + want, "");
+  var v: string = mp_bare(want);
+  if (!sl_has(info->vers, v)) {
+    mp_use_registry(s_empty());
+    return inx_err(name + " has no version " + v, "");
+  }
+  var base: string = fs_mbuild_home() + "/init";
+  var err: string = s_empty();
+  var dir: string = mp_fetch(p, base, name, v, &err);
+  mp_use_registry(s_empty());
+  if (slen(dir) == 0) {
+    return inx_err(err, "");
   }
   src->name = name;
-  src->version = want;
-  src->label = name + " " + want;
-  src->dir = fs_mbuild_home() + "/init/" + name + "@" + want;
-  src->driver_dir = src->dir + "/.driver";
-  var marker: string = inx_marker_for(name, want, rv, ix->registry);
-  if (s_eq(reg_marker(src->dir), marker)) {
-    return true;
-  }
-  var archive: string = reg_fetch(p, ix, want);
-  if (slen(archive) == 0) {
-    return inx_err(reg_error(), "");
-  }
-  if (fs_exists(src->dir)) {
-    sys_remove_tree(src->dir);
-  }
-  var xe: string = reg_extract(archive, rv->sha, src->dir, marker);
-  if (slen(xe) > 0) {
-    return inx_err(xe, "");
-  }
+  src->version = sv_canonical(v);
+  src->label = name + " " + sv_canonical(v);
+  src->dir = dir;
+  src->driver_dir = base + "/" + name + "-" + v + "/driver";
   return true;
 }
 

@@ -8,150 +8,13 @@ import "../model/semver";
 import "../model/manifest";
 import "../model/project";
 import "registry";
+import "mpkg";
 import "api";
 import "search";
 import "../build/toolchain";
 import "../config/config";
 import "../core/sys_linux" if linux;
 import "../core/sys_windows" if windows;
-
-// the version as its registry spells it (a Mettle registry has no "v"); ix is 0 for a local package.
-fn inf_ver(ix: RegIndex*, version: string) -> string {
-  if (ix != (RegIndex*)0 && s_eq(ix->kind, "json") && s_starts(version, "v")) {
-    return s_from(version, 1);
-  }
-  return version;
-}
-
-// the versions of ix that are versions, oldest first; only the unyanked ones when asked.
-fn inf_versions(ix: RegIndex*, unyanked: bool) -> StrList* {
-  var vs: StrList* = sl_new();
-  var i: int64 = 0;
-  while (i < ix->n) {
-    var rv: RegVersion* = &ix->versions[i];
-    i = i + 1;
-    if (!sv_is(rv->version) || (unyanked && rv->yanked)) {
-      continue;
-    }
-    var at: int64 = vs->len;
-    sl_push(vs, rv->version);
-    while (at > 0 && sv_cmp(sl_get(vs, at - 1), rv->version) > 0) {
-      sl_set(vs, at, sl_get(vs, at - 1));
-      at = at - 1;
-    }
-    sl_set(vs, at, rv->version);
-  }
-  return vs;
-}
-
-// numbers written in a version: "v1" 1, "1.2" 2, "v1.2.3-rc.1" 3.
-fn inf_parts(spec: string) -> int64 {
-  var core: string = spec;
-  var cut: int64 = s_find_byte(core, 45);
-  if (cut >= 0) {
-    core = s_sub(core, 0, cut);
-  }
-  var l: StrList* = s_split(core, 46);
-  var n: int64 = l->len;
-  free(l);
-  return n;
-}
-
-// "1.2" (or "v1", "1") names the newest stable version in that line, as get takes it.
-fn inf_in_line(version: string, spec: string) -> bool {
-  var v: string = version;
-  var w: string = spec;
-  if (s_starts(v, "v")) {
-    v = s_from(v, 1);
-  }
-  if (s_starts(w, "v")) {
-    w = s_from(w, 1);
-  }
-  return slen(w) > 0 && s_starts(v, w + ".") && s_find_byte(v, 45) < 0;
-}
-
-// the version spec names: nothing or "latest" is the newest stable unyanked one (else the
-// newest unyanked, else the newest);
-// "v1.2.0" or "1.2.0" that one, yanked or not; "v1" or "1.2" the newest stable unyanked one in that line.
-fn inf_pick(ix: RegIndex*, spec: string) -> RegVersion* {
-  var vs: StrList* = inf_versions(ix, false);
-  defer free(vs);
-  var i: int64 = vs->len - 1;
-  if (slen(spec) == 0 || s_eq(spec, "latest")) {
-    while (i >= 0) {
-      var rv: RegVersion* = reg_version(ix, sl_get(vs, i));
-      if (!rv->yanked && s_find_byte(rv->version, 45) < 0) {
-        return rv;
-      }
-      i = i - 1;
-    }
-    var pre: RegVersion* = sr_newest(ix);
-    if (pre != (RegVersion*)0) {
-      return pre;
-    }
-    if (vs->len > 0) {
-      return reg_version(ix, sl_get(vs, vs->len - 1));
-    }
-    fail(ix->name + " has no versions in registry " + ix->registry);
-  }
-  if (inf_parts(spec) < 3) {
-    while (i >= 0) {
-      var rv2: RegVersion* = reg_version(ix, sl_get(vs, i));
-      if (!rv2->yanked && inf_in_line(sl_get(vs, i), spec)) {
-        return rv2;
-      }
-      i = i - 1;
-    }
-  } else {
-    var exact: RegVersion* = reg_version(ix, spec);
-    if (exact != (RegVersion*)0) {
-      return exact;
-    }
-  }
-  var shown: StrList* = sl_new();
-  defer free(shown);
-  i = 0;
-  while (i < vs->len) {
-    if (!reg_version(ix, sl_get(vs, i))->yanked) {
-      sl_push(shown, inf_ver(ix, sl_get(vs, i)));
-    }
-    i = i + 1;
-  }
-  if (shown->len > 0) {
-    fail_hint(ix->name + " has no version " + spec, "available versions: " + sl_join(shown, ", "));
-  }
-  fail(ix->name + " has no version " + spec + " (registry " + ix->registry + " has only yanked ones)");
-  return (RegVersion*)0;
-}
-
-// "did you mean greet? (in registry default)" for a name no registry has, or "".
-fn inf_suggest(p: Project*, name: string) -> string {
-  var regs: RegList* = reg_list(p);
-  var names: StrList* = sl_new();
-  var wheres: StrList* = sl_new();
-  var r: int64 = 0;
-  while (r < regs->names->len) {
-    var all: RegAll* = reg_all(p, sl_get(regs->names, r), false);
-    var k: int64 = 0;
-    while (all->ok && k < all->n) {
-      if (!sl_has(names, all->ixs[k]->name)) {
-        sl_push(names, all->ixs[k]->name);
-        sl_push(wheres, sl_get(regs->names, r));
-      }
-      k = k + 1;
-    }
-    r = r + 1;
-  }
-  var sug: string = man_suggest(name, names);
-  var said: string = s_empty();
-  if (slen(sug) > 0) {
-    said = "did you mean " + sug + "? (in registry " + sl_get(wheres, sl_index(names, sug)) + ")";
-  }
-  free(names);
-  free(wheres);
-  free(regs);
-  return said;
-}
 
 // the comment lines directly above the declaration on line `at` (1-based) of
 // lines, trimmed, in order; decorator lines between are skipped.
@@ -268,8 +131,8 @@ fn inf_meta(m: Manifest*, key: string) -> string {
 // README's first paragraph, the rows (labels and values, between the
 // metadata and the dependencies), dependencies, functions. with readme, the
 // README as is instead, or the functions when there is none. m is 0 when
-// there is no manifest; ix is 0 for a package that is not from a registry.
-fn inf_show(name: string, version: string, yanked: bool, m: Manifest*, desc: string, dir: string, labels: StrList*, values: StrList*, ix: RegIndex*, readme: bool) {
+// there is no manifest, and then mettle.package gives license and source.
+fn inf_show(name: string, version: string, yanked: bool, m: Manifest*, desc: string, dir: string, labels: StrList*, values: StrList*, readme: bool) {
   var root: string = man_import_dir(m, dir);
   var surf: ApiSurface* = api_surface_dir(root);
   defer free(surf);
@@ -309,8 +172,16 @@ fn inf_show(name: string, version: string, yanked: bool, m: Manifest*, desc: str
     say("  " + intro);
   }
   say("");
-  inf_row("License", inf_meta(m, "license"));
-  inf_row("Source", inf_meta(m, "repository"));
+  var license: string = inf_meta(m, "license");
+  if (slen(license) == 0) {
+    license = inf_pkg_field(dir, "license");
+  }
+  var source: string = inf_meta(m, "repository");
+  if (slen(source) == 0) {
+    source = inf_pkg_field(dir, "source");
+  }
+  inf_row("License", license);
+  inf_row("Source", source);
   inf_row("Authors", inf_meta(m, "authors"));
   var r: int64 = 0;
   while (r < labels->len) {
@@ -325,7 +196,7 @@ fn inf_show(name: string, version: string, yanked: bool, m: Manifest*, desc: str
     if (slen(d->path) > 0) {
       sl_push(deps, d->key + " (path " + d->path + ")");
     } else if (slen(d->version) > 0) {
-      sl_push(deps, d->key + " " + inf_ver(ix, d->version));
+      sl_push(deps, d->key + " " + d->version);
     } else {
       sl_push(deps, d->key);
     }
@@ -402,75 +273,93 @@ export fn info_cmd(p: Project*) -> int32 {
     if (lm != (Manifest*)0) {
       lver = lm->version;
     }
-    inf_show(lname, lver, false, lm, s_empty(), local, labels, values, (RegIndex*)0, readme);
+    inf_show(lname, lver, false, lm, s_empty(), local, labels, values, readme);
     return 0;
   }
   if (!man_is_package_name(name)) {
     fail("`" + name + "` is not a package name (a lower-case letter, then lower-case letters, digits and '_')");
   }
-  // the fetches must not write status lines among the report
+  // the install must not write status lines among the report
   var quiet: bool = g_quiet;
   g_quiet = true;
-  var ix: RegIndex* = reg_find(p, name, s_empty(), true);
-  if (!ix->ok) {
-    fail(ix->err);
+  var info: MpInfo* = mp_info(p, name);
+  if (!info->ok) {
+    fail(info->err);
   }
-  if (!ix->found) {
-    var msg: string = ix->err;
-    if (slen(msg) == 0) {
-      msg = "no registry has a package named " + name;
-    }
-    error_msg(msg);
-    if (!s_contains(msg, "--offline")) {
-      var sug: string = inf_suggest(p, name);
-      if (slen(sug) > 0) {
-        err_line("  " + cyan("help") + ": " + sug);
-      }
-    }
-    exit_with(1);
+  if (!info->found) {
+    fail_hint("the registry has no package named " + name, "look for it with `mbuild search " + name + "`");
   }
-  var rv: RegVersion* = inf_pick(ix, spec);
-  var m: Manifest* = reg_manifest(p, ix, rv->version);
-  if (m == (Manifest*)0) {
-    fail(reg_error());
+  var want: string = spec;
+  if (slen(want) == 0) {
+    want = "latest";
   }
-  var u: SrUnpacked* = sr_unpack(p, ix, rv);
-  defer free(u);
-  if (slen(u->dir) == 0) {
-    fail(u->why);
+  var v: string = s_empty();
+  if (mp_spec_parts(want) == 3 && sl_has(info->vers, mp_bare(want))) {
+    v = mp_bare(want);
+  } else if (mp_spec_parts(want) > 0 || s_eq(want, "latest")) {
+    v = mp_newest(info, want);
+  }
+  if (slen(v) == 0) {
+    fail("the registry has no version of " + name + " that " + want + " names (it has " + sl_join(info->vers, ", ") + ")");
+  }
+  var err: string = s_empty();
+  var dir: string = mp_fetch(p, fs_mbuild_home() + "/info", name, v, &err);
+  if (slen(dir) == 0) {
+    fail(err);
   }
   g_quiet = quiet;
+  var m: Manifest* = (Manifest*)0;
+  if (fs_is_file(dir + "/mbuild.mettle")) {
+    m = cfg_load_dir(p, dir, name);
+  }
   var labels: StrList* = sl_of("Registry");
   defer free(labels);
-  var values: StrList* = sl_of(ix->registry);
-  defer free(values);
-  // the Mettle registry has a page per package
-  if (s_eq(ix->kind, "json")) {
-    var base: string = ix->url;
-    while (s_ends(base, "/")) {
-      base = s_sub(base, 0, slen(base) - 1);
-    }
-    if (s_starts(base, "http://") || s_starts(base, "https://")) {
-      sl_push(labels, "Docs");
-      sl_push(values, base + "/" + name + "/");
-    }
+  var reg: string = reg_address(p);
+  if (slen(reg) == 0) {
+    reg = "the compiler's default";
   }
+  var values: StrList* = sl_of(reg);
+  defer free(values);
   var shown: StrList* = sl_new();
   defer free(shown);
-  var vs: StrList* = inf_versions(ix, false);
-  defer free(vs);
-  var i: int64 = vs->len - 1;
-  while (i >= 0) {
-    var label: string = inf_ver(ix, sl_get(vs, i));
-    if (reg_version(ix, sl_get(vs, i))->yanked) {
+  var i: int64 = 0;
+  while (i < info->vers->len) {
+    var label: string = sl_get(info->vers, i);
+    if (sl_has(info->yanked, label)) {
       label = label + " (yanked)";
     }
     sl_push(shown, label);
-    i = i - 1;
+    i = i + 1;
   }
   sl_push(labels, "Versions");
   sl_push(values, sl_join(shown, ", "));
-  inf_show(name, inf_ver(ix, rv->version), rv->yanked, m, ix->desc, u->dir, labels, values, ix, readme);
-  sys_remove_tree(fs_mbuild_home() + "/search");
+  var reqs: StrList* = mp_requires(dir);
+  defer free(reqs);
+  if (m == (Manifest*)0 && reqs->len > 0) {
+    sl_push(labels, "Requires");
+    sl_push(values, sl_join(reqs, ", "));
+  }
+  inf_show(name, v, sl_has(info->yanked, v), m, info->desc, dir, labels, values, readme);
   return 0;
+}
+
+// a key of dir/mettle.package, "" when absent
+fn inf_pkg_field(dir: string, key: string) -> string {
+  var r: FsRead = fs_read(dir + "/mettle.package");
+  if (!r.ok) {
+    return s_empty();
+  }
+  var lines: StrList* = s_lines(r.data);
+  var out: string = s_empty();
+  var i: int64 = 0;
+  while (i < lines->len) {
+    var t: string = s_trim(sl_get(lines, i));
+    var eq: int64 = s_find_byte(t, 61);
+    if (eq > 0 && s_eq(s_trim(s_sub(t, 0, eq)), key)) {
+      out = s_trim(s_from(t, eq + 1));
+    }
+    i = i + 1;
+  }
+  free(lines);
+  return out;
 }
