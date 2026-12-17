@@ -37,7 +37,6 @@ F="$S/fx"
 sh "$here/tests/fixtures/make-registry.sh" "$F" >/dev/null || exit 1
 for v in v1.0.0 v1.1.0 v1.2.0 v2.0.0; do
   cp -r "$F/src/apilib-$v" "$S/$v"
-  rm "$S/$v/manifest.toml"
 done
 
 # a package with files that are not part of its API.
