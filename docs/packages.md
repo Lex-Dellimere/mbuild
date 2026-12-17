@@ -60,7 +60,6 @@ fn main() -> int32 {
 
 ```text
 $ mbuild new site --from greet --opt who=world --opt style=loud --yes
-    Fetching greet v1.0.0 (default)
      Created site/mbuild.mettle (package `site`, depends on greet v1.0.0, strutil v1.1.0)
      Created site/src/main.mettle
      Command hi: greet world from the shell
@@ -184,12 +183,12 @@ rules of your direct dependencies, updated whenever dependencies change:
 ```text
 # >>> mbuild: AGENT.rules of this project's dependencies (generated)
 # read a dependency's file before using it
-# greet v1.0.0: .mbuild/deps/greet/AGENT.rules
-# strutil v1.1.0: .mbuild/deps/strutil/AGENT.rules
+# greet v1.0.0: .mettle/packages/greet-1.0.0/AGENT.rules
+# strutil v1.1.0: .mettle/packages/strutil-1.1.0/AGENT.rules
 # <<< mbuild
 ```
 
-the paths are the extracted packages, so they always match what you build
+the paths are the installed packages, so they always match what you build
 with. everything outside the block is yours. the file is created when the
 first dependency with rules arrives. turn it off with `mb_agents(false)`.
 
@@ -198,7 +197,7 @@ first dependency with rules arrives. turn it off with `mb_agents(false)`.
 
 ```text
 $ mbuild agents strutil
-== strutil v1.1.0 (.mbuild/deps/strutil/AGENT.rules)
+== strutil v1.1.0 (.mettle/packages/strutil-1.1.0/AGENT.rules)
 strutil: string helpers. Every function is pure.
 ```
 

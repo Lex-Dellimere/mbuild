@@ -2,7 +2,7 @@
 
 mbuild is a build tool and package manager for [Mettle](https://github.com/The-Mettle-Project/Mettle), and it's written in mettle.
 
-it builds mettle programs for linux and windows, from linux or from windows (or wine). packages come from a registry: a static folder of `.tar.gz` files plus an index, served from any web host or a plain directory. the project file, `mbuild.mettle`, is mettle code too, so your project's own commands and build hooks live right next to its dependencies. it only rebuilds what changed.
+it builds mettle programs for linux and windows, from linux or from windows (or wine). packages come from a registry: a static folder of `.tar` files plus an index, served from any web host or a plain directory, and the compiler's `mettle pkg` installs them. the project file, `mbuild.mettle`, is mettle code too, so your project's own commands and build hooks live right next to its dependencies. it only rebuilds what changed.
 
 ```bash
 mbuild init
@@ -12,7 +12,7 @@ mbuild run
 ## what it does
 
 - builds linux binaries and windows `.exe` files (on linux through wine)
-- deps from a registry, pinned by version and sha256 in `mbuild.lock`. `mbuild publish` puts your package in one
+- deps from a registry through the compiler's `mettle pkg`, pinned by version and sha256 in `mettle.lock`. `mbuild publish` puts your package in one
 - spots imports you didn't declare and adds them for you
 - `cmd_*` functions in `mbuild.mettle` become `mbuild NAME` commands, `hook_pre_build` / `hook_post_build` run around builds
 - components: swap one implementation of an interface for another at build time, at run time, or while the program runs
@@ -25,7 +25,7 @@ mbuild run
 
 mbuild needs mettle v0.18.0 or later, the release or a build of the source (both from [Mettle](https://github.com/The-Mettle-Project/Mettle)). v0.17.0 and older can't build current projects.
 
-get mbuild with `git clone https://github.com/Lex-Dellimere/mbuild.git`. it builds itself: with no mbuild around yet, `tools/bootstrap.sh` fetches the packages `mbuild.lock` pins (curl, tar) and makes a throwaway mbuild with plain mettle, and that builds and installs the real thing:
+get mbuild with `git clone https://github.com/Lex-Dellimere/mbuild.git`. it builds itself: with no mbuild around yet, `tools/bootstrap.sh` installs the packages `mettle.lock` pins with `mettle pkg install` and makes a throwaway mbuild with plain mettle, and that builds and installs the real thing:
 
 ```bash
 cd mbuild
@@ -98,8 +98,7 @@ fn main() -> int32 {
 $ mbuild run
       Adding strutil v1.1.0 (registry default)
       Adding mbuild.mettle: mb_dep("strutil", "v1.1.0")
-   Resolving dependencies
-    Fetching strutil v1.1.0 (default)
+   Installed strutil 1.1.0
      Updated AGENT.rules
    Compiling hello (linux, debug)
     Finished in 0.0s
@@ -107,7 +106,7 @@ $ mbuild run
 hi!
 ```
 
-`mbuild.mettle` now has the dependency and `mbuild.lock` has the exact version and its sha256. or by hand:
+`mbuild.mettle` has the dependency, `mettle.package` its `require` line, and `mettle.lock` the exact version and its sha256. or by hand:
 
 ```bash
 mbuild get strutil@v1.0.0
@@ -161,7 +160,6 @@ a package can ship an `init.rules` that sets up a project for you:
 
 ```text
 $ mbuild new site --from greet --opt who=world --yes
-    Fetching greet v1.0.0 (default)
      Created site/mbuild.mettle (package `site`, depends on greet v1.0.0)
      Created site/src/main.mettle
      Command hi: greet world from the shell
@@ -196,11 +194,11 @@ this needs wine and a windows build of the mettle compiler: set `MBUILD_METTLE_W
 | `mbuild check` | type check without linking |
 | `mbuild doc [--check]` | write `docs/API.md` from the doc comments above the exports; `--check` fails on gaps and stale docs |
 | `mbuild clean` | remove build output |
-| `mbuild search [TEXT]` | find packages in the registries by name, description or function |
+| `mbuild search [TEXT]` | find packages in the registry by name or description |
 | `mbuild info PKG[@VERSION]` | a package: README intro, versions, dependencies, every exported function with its comment |
 | `mbuild get` / `remove` / `update` / `tidy` | manage deps |
 | `mbuild deps` / `why` / `outdated` | show the deps, why one is there, what's newer |
-| `mbuild fetch` / `vendor` | download everything so builds work offline / copy deps into `vendor/` |
+| `mbuild fetch` | install every package `mettle.lock` names |
 | `mbuild publish` | put this package in a registry |
 | `mbuild yank NAME@VERSION` | mark a published version so nothing new picks it |
 | `mbuild registry init DIR` | make an empty registry |

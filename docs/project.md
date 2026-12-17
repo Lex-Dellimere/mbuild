@@ -919,21 +919,16 @@ unset, and `mettle-<os>` also only without `--mettle` and `$METTLE`; it beats
 the project's `mb_toolchain`. `mbuild doctor` and `mbuild toolchain` show
 where each came from.
 
-replacements here never touch `mbuild.lock`; the resolved versions go to
-`.mbuild/local.lock` instead, and every command says so:
+replacements here never touch `mettle.package` or `mettle.lock`; mbuild maps
+the name to the directory in `mettle.deps`, and every command says so:
 
 ```text
-$ mbuild run
-note: using replacements from mbuild.local.mettle (strutil); mbuild.lock is left as it is
-   Resolving dependencies
-    Removing strutil v1.1.0
-...
 $ mbuild deps
-note: using replacements from mbuild.local.mettle (strutil); mbuild.lock is left as it is
+note: using replacements from mbuild.local.mettle (strutil); mettle.package and mettle.lock are left as they are
 strutil => ../strutil (replaced) (local)
 ```
 
-delete the line and the next build goes back to the lock.
+delete the line and the next build goes back to the registry version.
 
 ## mbuild init
 
@@ -950,11 +945,13 @@ hand-written `mettle.deps` become `mb_dep_path` calls.
 
 | path | what | commit it? |
 |---|---|---|
-| `mbuild.lock` | exact versions and sha256 of every package | yes |
+| `mettle.package` | the `require` lines `mettle pkg` installs, written from `mbuild.mettle` | yes |
+| `mettle.lock` | exact versions and sha256 of every package, written by `mettle pkg` | yes |
 | `AGENT.rules` | a block pointing at your dependencies' rules (yours outside it) | yes |
 | `mettle.deps` | the compiler's package map, so plain `mettle` and editors find packages; regenerated every build | no |
 | `build/` | outputs | no |
-| `.mbuild/` | extracted packages, caches, stamps, generated files | no |
+| `.mettle/` | the packages `mettle pkg` installed; it ignores itself in git | no |
+| `.mbuild/` | links to the packages, caches, stamps, generated files | no |
 
 `mbuild clean` removes `build/`, the C cache, `.mbuild/stamps`, `.mbuild/tmp`
 and `.mbuild/dep-bins`. `mbuild clean --all` removes all of `.mbuild/` too;

@@ -46,7 +46,7 @@ variables. after upgrading a system library, build with `--force`.
 ```text
 $ mbuild -v build
   > mettle for linux: /home/you/Mettle/bin/mettle ($METTLE)
-  > dependencies: mbuild.lock unchanged, packages in place
+  > dependencies: mettle.package and mettle.lock unchanged, packages in place
 ...
   > fresh: .mbuild/cache/linux/c/vecmath/csrc/vec.c.o
        Fresh vm (linux, debug)
@@ -97,15 +97,16 @@ inside a nested project to test it. test programs and the rest:
 
 ## dependencies
 
-while `mbuild.lock` and the requirements are unchanged and the extracted
-packages are the locked versions, mbuild touches no registry
-(`dependencies: mbuild.lock unchanged, packages in place` under `-v`).
-otherwise it resolves, keeps every lock pin that still fits, and extracts
-only packages whose version changed, from the download cache when it can.
+while `mettle.package` matches `mbuild.mettle`, `mettle.lock` matches
+`mettle.package` and every locked package is installed, mbuild runs no
+`mettle pkg` (`dependencies: mettle.package and mettle.lock unchanged,
+packages in place` under `-v`). otherwise it writes `mettle.package` and runs
+`mettle pkg install`, which keeps every lock pin that still fits and takes
+archives from its cache when it can.
 
-this check looks at versions, not files: edits inside `.mbuild/deps/` stay
-until the version changes or `mbuild clean --all`. to work on a dependency,
-use `mb_replace_path` in `mbuild.local.mettle`.
+`mettle pkg install` checks each installed package against the sha256 in
+`mettle.lock` and installs an edited one again. to work on a dependency, use
+`mb_replace_path` in `mbuild.local.mettle`.
 
 ## --force and clean
 
@@ -120,6 +121,6 @@ $ mbuild clean
      Removed .mbuild/tmp
 ```
 
-`mbuild clean` removes the outputs, the C cache and every stamp; extracted
-packages stay. `mbuild clean --all` removes all of `.mbuild/` too, and the
-next build extracts the packages again from the download cache.
+`mbuild clean` removes the outputs, the C cache and every stamp; installed
+packages stay in `.mettle/packages`. `mbuild clean --all` removes all of
+`.mbuild/` too, and the next build links the packages again.

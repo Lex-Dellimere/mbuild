@@ -748,9 +748,11 @@ fn dx_install(cx: DxCx*, reqs: StrList*, force: bool) {
     );
   }
   var lock: MpLock* = mp_lock_read(p->root);
-  var need: bool = force || changed || !lock->present || !dx_same(lock->roots, reqs) || dx_dirs_missing(p, lock);
+  var need: bool = force || changed || !lock->present || !dx_same(lock->roots, reqs);
+  need = need || dx_dirs_missing(p, lock);
   free(lock);
   if (!need) {
+    verbose("dependencies: mettle.package and mettle.lock unchanged, packages in place");
     return;
   }
   if (changed && !fs_write(file, text)) {
@@ -836,7 +838,7 @@ fn dx_links(cx: DxCx*) {
         verbose("removing the link " + path);
         sys_remove_link(path);
       } else if (fs_is_file(path + "/.mbuild-pkg")) {
-        verbose("removing " + path + " (mettle pkg installs packages now)");
+        verbose("removing " + path + " (a package directory mettle pkg does not manage)");
         sys_remove_tree(path);
       }
     }
