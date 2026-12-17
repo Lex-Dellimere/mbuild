@@ -3,10 +3,9 @@
 //   deps_test <project-dir> <command> [args] [--offline] [--locked] [--force] [--verbose] [--quiet]
 //
 // commands: ensure | add-missing NAME... | auto NAME... | get SPEC... | remove NAME... |
-// update [NAME... | --all] | tidy USED... | deps [--tree] | fetch | why NAME |
-// outdated [NAME] | adopt | plan [--all] [--major] [NAME...] | apply NAME VERSION... |
-// restore-after NAME VERSION... | api NAME FROM TO [--added] | breaks NAME VERSION [DIR] |
-// mettle | vendor [--remove]
+// tidy USED... | deps [--tree] | fetch | why NAME | outdated [NAME] | adopt |
+// plan [--all] [--major] [NAME...] | apply NAME VERSION... | restore-after NAME VERSION... |
+// api NAME FROM TO [--added] | breaks NAME VERSION [DIR] | mettle
 // the project's mbuild.mettle is loaded with cfg_load. `ensure` prints one
 // line per selected package:
 //   MOD <name> <version> <checksum> registry=<r> path=<0|1> man=<0|1> replaced=<kind> dir=<dir>
@@ -106,8 +105,6 @@ fn main(argc: int32, argv: cstring*) -> int32 {
     code = deps_cmd_get(p);
   } else if (s_eq(command, "remove")) {
     code = deps_cmd_remove(p);
-  } else if (s_eq(command, "update")) {
-    code = deps_cmd_update(p);
   } else if (s_eq(command, "tidy")) {
     code = deps_cmd_tidy(p, opts->rest);
   } else if (s_eq(command, "deps")) {
@@ -118,8 +115,6 @@ fn main(argc: int32, argv: cstring*) -> int32 {
     code = deps_cmd_why(p);
   } else if (s_eq(command, "outdated")) {
     code = deps_cmd_outdated(p);
-  } else if (s_eq(command, "vendor")) {
-    code = deps_cmd_vendor(p);
   } else if (s_eq(command, "adopt")) {
     var n: int32 = deps_adopt_mettle_deps(p, false);
     say("WOULD " + s_int((int64)n));
@@ -190,9 +185,6 @@ fn main(argc: int32, argv: cstring*) -> int32 {
     var mds: DepState* = deps_ensure(p);
     var need: StrList* = deps_mettle_minimum(mds);
     say("MIN " + sl_join(need, " | "));
-    if (need->len >= 2) {
-      say("FALLBACK" + deps_mettle_fallback(p, sl_get(need, 1), "v0.17.0"));
-    }
     var mc: Mettle* = tc_select(p, "linux");
     var e: string = deps_mettle_check(p, mds, mc);
     if (slen(e) > 0) {

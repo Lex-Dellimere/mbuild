@@ -18,15 +18,26 @@ check() { name="$1"; shift; if "$@"; then ok "$name"; else bad "$name" "$(cat "$
 has() { grep -qF -- "$2" "$1"; }
 hasnt() { ! grep -qF -- "$2" "$1"; }
 code_is() { [ "$(cat "$S/last.code")" = "$1" ]; }
-lockv() { awk -v m="$2" '$1 == m { print $2 }' "$1/mbuild.lock"; }
-lockline() { awk -v m="$2" '$1 == m' "$1/mbuild.lock"; }
-idxsha() { awk -v v="$3" '$1 == v { sub("sha256=", "", $2); print $2 }' "$1/index/$2"; }
+# lockv DIR NAME: the version of NAME in DIR/mettle.lock
+lockv() {
+  awk -F'\t' -v m="$2" '$1 == "package" && $2 == m { print $3 }' "$1/mettle.lock" 2>/dev/null
+}
+# reqv DIR NAME: the version DIR/mettle.package requires of NAME
+reqv() { sed -n "s/^require = $2 //p" "$1/mettle.package" 2>/dev/null; }
+# regsha REGISTRY NAME VERSION: the sha256 of a release
+regsha() { awk -F'\t' -v v="$3" '$1 == "release" && $2 == v { print $3 }' "$1/v1/packages/$2.txt"; }
+tab="$(printf '\t')"
 
 D="${DRV:-}"
 if [ -z "$D" ]; then
   echo "== building the driver"
   sh "$here/tools/mcompile.sh" "$here/tests/unit/deps_test.mettle" -o "$S/drv" >"$S/dbuild.log" 2>&1 || { cat "$S/dbuild.log"; exit 1; }
   D="$S/drv"
+fi
+if [ -z "${MB:-}" ]; then
+  sh "$here/tools/mcompile.sh" "$here/src/main.mettle" -o "$S/mbuild" >"$S/mbuild.log" 2>&1 ||
+    { cat "$S/mbuild.log"; exit 1; }
+  MB="$S/mbuild"
 fi
 
 F="$S/fx"
@@ -40,13 +51,15 @@ export MBUILD_METTLE_LINUX="$METTLE"
 mkdir -p "$MBUILD_HOME"
 
 drv() { "$D" "$@" >"$S/last.out" 2>&1; echo $? >"$S/last.code"; }
+mb() { (cd "$1" && shift && "$MB" "$@") >"$S/last.out" 2>&1; echo $? >"$S/last.code"; }
 # proj DIR then lines on stdin: mb_dep*/mb_replace_* lines go to fn deps(), the rest to fn project(); src/main.mettle from $MAIN
 proj() {
   rm -rf "$1"; mkdir -p "$1/src"
   awk -v name="$(basename "$1")" '
     /^mb_(dep|replace)/ { d = d "  " $0 "\n"; next }
     { p = p "  " $0 "\n" }
-    END { printf "import \"mbuild/api\";\n\nfn project() {\n  mb_package(\"%s\", \"v0.1.0\");\n%s}\n\nfn deps() {\n%s}\n", name, p, d }' >"$1/mbuild.mettle"
+    END { printf "import \"mbuild/api\";\n\nfn project() {\n  mb_package(\"%s\", \"v0.1.0\");\n%s}\n\nfn deps() {\n%s}\n", name, p, d }
+  ' >"$1/mbuild.mettle"
   printf '%s\n' "${MAIN:-fn main() -> int32 { return 0; \}}" >"$1/src/main.mettle"
 }
 
@@ -56,95 +69,138 @@ unit() { if out=$(METTLE="$METTLE" TMPDIR="$S" sh "$here/tools/mcheck.sh" "$here
 echo "== unit tests"
 unit semver_test
 
-echo "== auto-add and the lock"
+echo "== auto-add, mettle.package and mettle.lock"
 P="$S/app"
 MAIN='import "strutil/strutil";
 import "vecmath/vecmath";
 fn main() -> int32 { return su_ver() + vm_one(); }' proj "$P" <<'EOF'
+mb_meta("description", "an app");
+mb_meta("license", "MIT");
 mb_dep("vecmath", "v0.2.0");
 EOF
 before=$(wc -l <"$P/mbuild.mettle")
 drv "$P" auto strutil vecmath
 check "auto exits 0" code_is 0
-check "auto adds strutil" has "$S/last.out" "Adding strutil v1.1.0 (registry default)"
-check "lock: strutil line" [ "$(lockline "$P" strutil)" = "strutil v1.1.0 default sha256:$(idxsha "$R" strutil v1.1.0)" ]
-check "lock: vecmath v0.2.0" [ "$(lockv "$P" vecmath)" = "v0.2.0" ]
-check "lock: format 3" has "$P/mbuild.lock" "# format 3"
+check "auto adds strutil" has "$S/last.out" "Adding strutil v1.1.0"
 check "mbuild.mettle gained one line" [ "$(wc -l <"$P/mbuild.mettle")" -eq $((before + 1)) ]
 check "mbuild.mettle declares strutil" has "$P/mbuild.mettle" 'mb_dep("strutil", "v1.1.0");'
-check "package extracted" [ -f "$P/.mbuild/deps/strutil/strutil.mettle" ]
-check "root mettle.deps: package" has "$P/mettle.deps" "strutil=./.mbuild/deps/strutil"
-check "root mettle.deps: itself" has "$P/mettle.deps" "app=."
-check "root mettle.deps: api" has "$P/mettle.deps" "mbuild=./.mbuild/api/mbuild"
-check "package block" has "$P/.mbuild/deps/vecmath/mettle.deps" "strutil=../strutil"
+cat >"$S/app.package" <<'EOF'
+# mbuild writes this file from mbuild.mettle
+name = app
+version = 0.1.0
+description = an app
+license = MIT
+require = strutil 1.1.0
+require = vecmath 0.2.0
+EOF
+check "mettle.package: the package and its sorted requirements" \
+  cmp -s "$P/mettle.package" "$S/app.package"
+check "mettle.lock: the requirements" \
+  sh -c 'grep -qx "require${1}strutil${1}1.1.0" "$0" && grep -qx "require${1}vecmath${1}0.2.0" "$0"' \
+  "$P/mettle.lock" "$tab"
+check "mettle.lock: strutil and its sha256" \
+  grep -qx "package${tab}strutil${tab}1.1.0${tab}$(regsha "$R" strutil 1.1.0)" "$P/mettle.lock"
+check "mettle.lock: vecmath 0.2.0" [ "$(lockv "$P" vecmath)" = 0.2.0 ]
+check "installed into .mettle/packages" [ -f "$P/.mettle/packages/strutil-1.1.0/strutil.mettle" ]
+check ".mbuild/deps links to it" \
+  [ "$(readlink "$P/.mbuild/deps/strutil")" = "$P/.mettle/packages/strutil-1.1.0" ]
+check "root mettle.deps block: itself" has "$P/mettle.deps" "app=."
+check "root mettle.deps block: api" has "$P/mettle.deps" "mbuild=./.mbuild/api/mbuild"
+check "mettle pkg's lines below the block" \
+  sh -c 'sed -n "/^# <<< mbuild/,\$p" "$0" | grep -qx "strutil=.mettle/packages/strutil-1.1.0"' \
+  "$P/mettle.deps"
 drv "$P" ensure -v
-check "second ensure: fast path" has "$S/last.out" "mbuild.lock unchanged"
-check "second ensure: no resolving" hasnt "$S/last.out" "Resolving"
-check "ensure: checksum and registry" has "$S/last.out" "MOD strutil v1.1.0 sha256:$(idxsha "$R" strutil v1.1.0) registry=default"
+check "second ensure: nothing installed" hasnt "$S/last.out" "Installed"
+check "ensure: checksum and registry" \
+  has "$S/last.out" "MOD strutil v1.1.0 sha256:$(regsha "$R" strutil 1.1.0) registry=default"
 drv "$P" why strutil
-check "why: head" has "$S/last.out" "strutil v1.1.0 (selected: the highest of the versions required)"
-check "why: chain" has "$S/last.out" "mbuild.mettle -> vecmath v0.2.0 requires v1.1.0"
-check "why: import" has "$S/last.out" "src/main.mettle:1"
+check "why: head" has "$S/last.out" "strutil v1.1.0 (registry)"
+check "why: required by mbuild.mettle" has "$S/last.out" "  mbuild.mettle (v1.1.0)"
+check "why: required by vecmath" has "$S/last.out" "  vecmath 0.2.0 (1.1.0)"
+check "why: import" has "$S/last.out" "  src/main.mettle"
 drv "$P" deps
-check "deps: registry shown" has "$S/last.out" "strutil v1.1.0 (default)"
+check "deps: from the registry" has "$S/last.out" "strutil v1.1.0 (registry)"
 
-echo "== cross-line conflict"
+echo "== an mbuild.lock"
+P="$S/oldlock"
+proj "$P" <<'EOF'
+mb_dep("strutil", "v1.0.0");
+EOF
+printf '# mbuild.lock: generated by mbuild. Commit it.\nstrutil v1.0.0 default sha256:%064d\n' 0 \
+  >"$P/mbuild.lock"
+drv "$P" ensure --locked
+check "--locked with no mettle.package fails" code_is 1
+check "... saying why" \
+  has "$S/last.out" "error: mettle.package does not match mbuild.mettle, and --locked forbids changing it"
+check "... and keeps mbuild.lock" [ -f "$P/mbuild.lock" ]
+drv "$P" ensure
+check "a project with an mbuild.lock loses it" [ ! -e "$P/mbuild.lock" ]
+check "... with a note" \
+  has "$S/last.out" "note: removed mbuild.lock: mettle pkg keeps the versions in mettle.lock"
+check "... and gets a mettle.lock" [ "$(lockv "$P" strutil)" = 1.0.0 ]
+drv "$P" ensure --locked
+check "--locked passes when nothing changes" code_is 0
+
+echo "== major versions"
 P="$S/cross"
 proj "$P" <<'EOF'
 mb_dep("old", "v1.0.0");
 mb_dep("new2", "v1.0.0");
 EOF
 drv "$P" ensure
-check "cross-line exits 1" code_is 1
-check "cross-line headline" has "$S/last.out" "error: apilib is required at incompatible versions:"
-check "cross-line v1 row" has "$S/last.out" "    v1.0.0 (line v1) by mbuild.mettle -> old v1.0.0"
-check "cross-line v2 row" has "$S/last.out" "    v2.0.0 (line v2) by mbuild.mettle -> new2 v1.0.0"
-check "cross-line why" has "$S/last.out" "  a program holds one version of a package: two lines would declare the same exported names twice"
-check "cross-line upgrade help" has "$S/last.out" "help: old v1.1.0 requires apilib v2.0.0: run \`mbuild get old@v1.1.0\`"
-check "cross-line replace help" has "$S/last.out" "help: or choose one version for the whole build in mbuild.mettle (you take responsibility for the others):"
-check "cross-line replace call" has "$S/last.out" '          mb_replace_version("apilib", "v2.0.0");'
-check "cross-line: no lock" [ ! -f "$P/mbuild.lock" ]
-
-echo "== v0 lines"
-P="$S/vzero"
+check "two major versions below the requirements exit 1" code_is 1
+check "... as mettle pkg says" has "$S/last.out" "error: mettle pkg install: "
+check "... and no mettle.lock" [ ! -f "$P/mettle.lock" ]
+L="$S/apilib2"
+proj "$L" <<'EOF'
+mb_dep("apilib", "v2.0.0");
+EOF
+P="$S/major"
 proj "$P" <<'EOF'
-mb_dep("z1", "v1.0.0");
-mb_dep("z2", "v1.0.0");
+mb_dep("apilib", "v1.0.0");
+mb_dep_path("apilib2", "../apilib2");
 EOF
 drv "$P" ensure
-check "v0 conflict exits 1" code_is 1
-check "v0 rows" has "$S/last.out" "v0.1.0 (line v0.1) by mbuild.mettle -> z1 v1.0.0"
-check "v0 rows 2" has "$S/last.out" "v0.2.0 (line v0.2) by mbuild.mettle -> z2 v1.0.0"
+check "a path package requiring another major version exits 1" code_is 1
+check "... naming both" \
+  has "$S/last.out" "error: apilib: mbuild.mettle requires 1.0.0 and path package apilib2 requires 2.0.0, and a program holds one major version of a package"
 
 echo "== replace version"
 P="$S/repv"
 proj "$P" <<'EOF'
 mb_dep("old", "v1.0.0");
-mb_dep("new2", "v1.0.0");
-mb_replace_version("apilib", "v2.0.0");
+mb_replace_version("apilib", "v1.2.0");
 EOF
 drv "$P" ensure
 check "replace version builds" code_is 0
-check "replace version selected" has "$S/last.out" "MOD apilib v2.0.0 "
+check "replace version: mettle.package requires it" [ "$(reqv "$P" apilib)" = 1.2.0 ]
+check "replace version selected" has "$S/last.out" "MOD apilib v1.2.0 "
 check "replace version kind" has "$S/last.out" "replaced=version"
-check "replace version locked" [ "$(lockv "$P" apilib)" = "v2.0.0" ]
+check "replace version locked" [ "$(lockv "$P" apilib)" = 1.2.0 ]
 drv "$P" why apilib
-check "why: replaced" has "$S/last.out" "(selected: replaced in mbuild.mettle)"
+check "why: replaced" has "$S/last.out" "apilib => v1.2.0 (replaced)"
 
 echo "== replace path"
 mkdir -p "$S/strutil-local"
-printf 'export fn su_ver() -> int32 { return 999; }\n' >"$S/strutil-local/strutil.mettle"
+cat >"$S/strutil-local/strutil.mettle" <<'EOF'
+export fn su_ver() -> int32 { return 999; }
+export fn su_shout(s: string) -> string { return s + "?"; }
+export fn su_twice(s: string) -> string { return s + "~" + s; }
+EOF
 P="$S/repp"
-proj "$P" <<'EOF'
+MAIN='import "std/io";
+import "textfmt/textfmt";
+fn main() -> int32 { println(tf_banner("x")); return 0; }' proj "$P" <<'EOF'
 mb_dep("textfmt", "v0.1.0");
 mb_replace_path("strutil", "../strutil-local");
 EOF
 drv "$P" ensure
 check "replace path builds" code_is 0
 check "replace path kind" has "$S/last.out" "replaced=path dir=$S/strutil-local"
-check "replace path link" [ -L "$P/.mbuild/deps/strutil" ]
-check "replace path not locked" [ -z "$(lockline "$P" strutil)" ]
-check "replace path: textfmt sees it" has "$P/.mbuild/deps/textfmt/mettle.deps" "strutil=../strutil"
+check "replace path link" [ "$(readlink "$P/.mbuild/deps/strutil")" = "$S/strutil-local" ]
+check "replace path: not in mettle.package" [ -z "$(reqv "$P" strutil)" ]
+mb "$P" run
+check "replace path: a registry package keeps the registry's strutil" has "$S/last.out" "x!x!"
 
 echo "== local replacement"
 P="$S/repl"
@@ -152,16 +208,20 @@ proj "$P" <<'EOF'
 mb_dep("textfmt", "v0.1.0");
 EOF
 drv "$P" ensure
-cp "$P/mbuild.lock" "$S/repl.lock"
+cp "$P/mettle.package" "$S/repl.package"
+cp "$P/mettle.lock" "$S/repl.lock"
 printf 'import "mbuild/api";\n\nfn local() {\n  mb_replace_path("strutil", "../strutil-local");\n}\n' >"$P/mbuild.local.mettle"
 drv "$P" ensure
 check "local replace builds" code_is 0
-check "local replace note" has "$S/last.out" "note: using replacements from mbuild.local.mettle (strutil); mbuild.lock is left as it is"
-check "local.lock written" [ -f "$P/.mbuild/local.lock" ]
-check "mbuild.lock unchanged" cmp -s "$P/mbuild.lock" "$S/repl.lock"
+check "local replace note" \
+  has "$S/last.out" "note: using replacements from mbuild.local.mettle (strutil); mettle.package and mettle.lock are left as they are"
+check "local replace: mettle.package unchanged" cmp -s "$P/mettle.package" "$S/repl.package"
+check "local replace: mettle.lock unchanged" cmp -s "$P/mettle.lock" "$S/repl.lock"
+check "local replace: the link" [ "$(readlink "$P/.mbuild/deps/strutil")" = "$S/strutil-local" ]
 rm "$P/mbuild.local.mettle"
 drv "$P" ensure
-check "local replace gone: back to the package" [ ! -L "$P/.mbuild/deps/strutil" ]
+check "local replace gone: back to the package" \
+  [ "$(readlink "$P/.mbuild/deps/strutil")" = "$P/.mettle/packages/strutil-1.1.0" ]
 
 echo "== outdated"
 P="$S/outd"
@@ -169,36 +229,23 @@ proj "$P" <<'EOF'
 mb_dep("apilib", "v1.0.0");
 EOF
 drv "$P" outdated
-check "outdated row" sh -c "tr -s ' ' <'$S/last.out' | grep -qF 'apilib v1.0.0 v1.2.0 v2.0.0 (new line) mbuild.mettle'"
+check "outdated row" \
+  sh -c "tr -s ' ' <'$S/last.out' | grep -qxF 'apilib 1.0.0 1.2.0 2.0.0 (new major) mbuild.mettle'"
 drv "$P" plan
-check "plan in line" has "$S/last.out" "PLAN apilib v1.0.0 -> v1.2.0 compatible [v1.2.0 v1.1.0]"
-check "plan new line" has "$S/last.out" "LINE apilib v2.0.0"
+check "plan in the major version" \
+  has "$S/last.out" "PLAN apilib v1.0.0 -> v1.2.0 compatible [v1.2.0 v1.1.0]"
+check "plan new major version" has "$S/last.out" "LINE apilib v2.0.0"
 drv "$P" api apilib v1.0.0 v1.2.0
-check "api report from archives" has "$S/last.out" "removed  fn al_mul"
+check "api report from installed versions" has "$S/last.out" "removed  fn al_mul"
 
 echo "== mettle minimum"
 P="$S/minimum"
 proj "$P" <<'EOF'
-mb_dep("needs", "v1.0.0");
+mb_dep("needs", "v0.9.0");
 EOF
 drv "$P" mettle
-check "minimum" has "$S/last.out" "MIN v0.99.0 | needs v1.0.0"
-check "fallback" has "$S/last.out" ", or require needs v0.9.0, the newest version that supports Mettle v0.17.0"
-
-echo "== lock merge repair"
-P="$S/merge"
-proj "$P" <<'EOF'
-mb_dep("strutil", "v1");
-EOF
-drv "$P" ensure
-s0=$(idxsha "$R" strutil v1.0.0); s1=$(idxsha "$R" strutil v1.1.0)
-printf '# mbuild.lock: generated by mbuild. Commit it.\n# format 3\n<<<<<<< ours\n# requirements aaa\nstrutil v1.0.0 default sha256:%s\n=======\n# requirements bbb\nstrutil v1.1.0 default sha256:%s\n>>>>>>> theirs\n' "$s0" "$s1" >"$P/mbuild.lock"
-drv "$P" ensure --locked
-check "conflict + --locked fails" has "$S/last.out" "mbuild.lock has merge conflict markers"
-drv "$P" ensure
-check "repaired" has "$S/last.out" "Repaired merge conflict in mbuild.lock"
-check "repaired: higher kept" [ "$(lockv "$P" strutil)" = "v1.1.0" ]
-check "repaired: no markers" hasnt "$P/mbuild.lock" "<<<<<<<"
+check "minimum" has "$S/last.out" "MIN v0.17.0 | needs v0.9.0"
+check "minimum met" has "$S/last.out" "METTLE OK"
 
 echo "== registries"
 P="$S/pin"
@@ -207,188 +254,113 @@ mb_registry("corp", "$C/registry");
 mb_dep_from("corp", "strutil", "v1.0.0");
 EOF
 drv "$P" ensure
-check "pinned registry used" [ "$(lockline "$P" strutil | cut -d' ' -f3)" = "corp" ]
-P="$S/first"
-proj "$P" <<EOF
-mb_registry("corp", "$C/registry");
-mb_dep("strutil", "v1.0.0");
-EOF
-drv "$P" ensure
-check "unpinned: first in order" [ "$(lockline "$P" strutil | cut -d' ' -f3)" = "corp" ]
+check "pinned registry used" \
+  has "$S/last.out" "MOD strutil v1.0.0 sha256:$(regsha "$C/registry" strutil 1.0.0) registry=corp"
 P="$S/dflt"
 proj "$P" <<'EOF'
 mb_dep("strutil", "v1.0.0");
 EOF
 drv "$P" ensure
-check "unpinned: default" [ "$(lockline "$P" strutil | cut -d' ' -f3)" = "default" ]
+check "unpinned: default" has "$S/last.out" "registry=default"
+P="$S/tworeg"
+proj "$P" <<EOF
+mb_registry("corp", "$C/registry");
+mb_registry("corp2", "$R");
+mb_dep_from("corp", "strutil", "v1.0.0");
+mb_dep_from("corp2", "zero", "v0.1.0");
+EOF
+drv "$P" ensure
+check "two registries exit 1" code_is 1
+check "... saying mettle pkg reads one" \
+  has "$S/last.out" "error: mbuild.mettle takes packages from registries corp and corp2, and mettle pkg reads one"
 
-echo "== yanked"
+echo "== version specs"
 P="$S/yank"
 proj "$P" <<'EOF'
 mb_dep("yanky", "latest");
 EOF
 drv "$P" ensure
-check "latest skips yanked" [ "$(lockv "$P" yanky)" = "v1.0.0" ]
-sed -i "s/^yanky .*/yanky v1.0.1 default sha256:$(idxsha "$R" yanky v1.0.1)/" "$P/mbuild.lock"
-drv "$P" ensure
-check "locked yanked builds" code_is 0
-check "locked yanked warning" has "$S/last.out" "warning: yanky v1.0.1 is yanked in registry default; no later version of line v1 exists; \`mbuild get yanky@v1.0.0\` moves back to v1.0.0"
-
-echo "== integrity"
-P="$S/sum"
-proj "$P" <<'EOF'
-mb_dep("strutil", "v1.1.0");
-EOF
-drv "$P" ensure
-sed -i "s/^strutil .*/strutil v1.1.0 default sha256:$(printf '%064d' 0)/" "$P/mbuild.lock"
-drv "$P" ensure
-check "lock vs index mismatch fails" code_is 1
-check "mismatch headline" has "$S/last.out" "error: strutil v1.1.0 from registry default does not match mbuild.lock"
-check "mismatch lock row" has "$S/last.out" "    mbuild.lock   sha256:0000000000000000..."
-check "mismatch help" has "$S/last.out" "help: if you trust the new bytes, delete the strutil line from mbuild.lock and build again (review the change first)"
-T="$S/tamper"
-sh "${MAKE_REGISTRY:-$here/tests/fixtures/make-registry.sh}" "$T" >/dev/null
-P="$S/tam"
-proj "$P" <<'EOF'
-mb_dep("strutil", "v1.1.0");
-EOF
-MBUILD_REGISTRY="$T/registry" MBUILD_HOME="$S/home-t1" drv "$P" ensure
-mkdir -p "$S/evil" && printf 'export fn su_ver() -> int32 { return 666; }\n' >"$S/evil/strutil.mettle"
-tar -czf "$T/registry/pkg/strutil/strutil-v1.1.0.tar.gz" -C "$S/evil" strutil.mettle
-rm -rf "$P/.mbuild"
-MBUILD_REGISTRY="$T/registry" MBUILD_HOME="$S/home-t2" drv "$P" ensure
-check "re-tarred archive fails" code_is 1
-check "re-tarred archive: mismatch" has "$S/last.out" "does not match"
-
-echo "== git-era lock"
-P="$S/era"
+check "latest skips yanked" [ "$(reqv "$P" yanky)" = 1.0.0 ]
+check "latest stays in mbuild.mettle" has "$P/mbuild.mettle" 'mb_dep("yanky", "latest");'
+P="$S/spec"
 proj "$P" <<'EOF'
 mb_dep("strutil", "v1.0.0");
 EOF
-printf '# mbuild.lock: generated by mbuild. Commit it.\n# requirements x\n# module version commit\ngithub.com/demo/strutil v1.0.0 %s\n' "$(printf '%040d' 1)" >"$P/mbuild.lock"
-drv "$P" ensure --locked
-check "git era --locked fails" code_is 1
-check "git era --locked help" has "$S/last.out" "run mbuild once without --locked"
 drv "$P" ensure
-check "git era note" has "$S/last.out" "note: mbuild.lock is from the git era and is re-resolved"
-check "git era re-resolved" [ "$(lockv "$P" strutil)" = "v1.0.0" ]
+sed -i 's/"v1.0.0"/"v1"/' "$P/mbuild.mettle"
+drv "$P" ensure
+check "v1 keeps the version mettle.package requires" [ "$(reqv "$P" strutil)" = 1.0.0 ]
+sed -i 's/"v1"/"v1.1"/' "$P/mbuild.mettle"
+drv "$P" ensure
+check "v1.1 takes the newest it accepts" [ "$(reqv "$P" strutil)" = 1.1.0 ]
+sed -i 's/"v1.1"/"v1.0.0"/' "$P/mbuild.mettle"
+drv "$P" ensure
+check "v1.0.0 is a minimum: 1.1.0 stays" [ "$(reqv "$P" strutil)" = 1.1.0 ]
 
-echo "== offline, vendor"
+echo "== mettle pkg failures"
+P="$S/sum"
+proj "$P" <<'EOF'
+mb_dep("badsum", "v1.0.0");
+EOF
+drv "$P" ensure
+check "a failed install exits 1" code_is 1
+check "... with mettle pkg's error" has "$S/last.out" "error: mettle pkg install: badsum-1.0.0"
+
+echo "== fetch"
 P="$S/off"
 proj "$P" <<'EOF'
 mb_dep("textfmt", "v0.1.0");
 EOF
 cp -r "$F" "$S/fx2"
-MBUILD_REGISTRY="$S/fx2/registry" MBUILD_HOME="$S/home-off" drv "$P" fetch
-check "fetch" has "$S/last.out" "builds can now run with --offline"
+MBUILD_REGISTRY="$S/fx2/registry" drv "$P" fetch
+check "fetch" has "$S/last.out" "Fetched 2 package(s); builds now need no network"
 rm -rf "$S/fx2" "$P/.mbuild"
-MBUILD_REGISTRY="$S/fx2/registry" MBUILD_HOME="$S/home-off" drv "$P" ensure --offline
-check "offline after fetch, registry gone" code_is 0
-check "offline: extracted" [ -f "$P/.mbuild/deps/strutil/strutil.mettle" ]
-P="$S/ven"
-proj "$P" <<'EOF'
-mb_dep("textfmt", "v0.1.0");
-EOF
-drv "$P" vendor
-check "vendor" has "$S/last.out" "Vendored 2 package(s) into vendor/"
-check "vendor modules.txt" has "$P/vendor/modules.txt" "strutil v1.1.0 sha256:"
-rm -rf "$P/.mbuild"
-MBUILD_REGISTRY="$S/nowhere" MBUILD_HOME="$S/home-none" drv "$P" ensure
-check "vendored build without registry" code_is 0
-check "vendored: dirs" has "$S/last.out" "dir=$P/vendor/textfmt"
-check "vendored: mettle.deps" has "$P/mettle.deps" "textfmt=./vendor/textfmt"
-echo '// changed' >>"$P/mbuild.lock"
-MBUILD_REGISTRY="$S/nowhere" drv "$P" ensure
-check "vendor out of date" has "$S/last.out" "error: vendor/ is out of date with mbuild.lock"
-drv "$P" vendor --remove
-check "vendor --remove" [ ! -d "$P/vendor" ]
+MBUILD_REGISTRY="$S/fx2/registry" drv "$P" ensure
+check "after fetch, the registry gone" code_is 0
+check "... the links come back" [ -f "$P/.mbuild/deps/strutil/strutil.mettle" ]
 
 echo "== errors and edits"
 P="$S/miss"
 proj "$P" </dev/null
 drv "$P" add-missing nosuch
-check "no such package" has "$S/last.out" "note: no registry has a package named nosuch (searched default)"
+check "no such package" has "$S/last.out" "note: the registry has no package named nosuch"
 check "no such package: not added" has "$S/last.out" "ADDED 0"
 P="$S/branch"
 proj "$P" <<'EOF'
 mb_dep("strutil", "main");
 EOF
 drv "$P" ensure
-check "branch spec refused" has "$S/last.out" 'error: strutil = "main": registry packages have versions only (v1.2.0, v1, latest)'
+check "branch spec refused" \
+  has "$S/last.out" 'error: strutil: `main` is not a version (v1.2.3, v1.2, v1 or latest)'
 P="$S/typo"
 proj "$P" <<'EOF'
 mb_dep("strutl", "v1.0.0");
 EOF
 drv "$P" ensure
-check "unknown package" has "$S/last.out" "no registry has a package named strutl"
-mkdir -p "$S/widgets" && printf '[package]\nname = "widgets"\n' >"$S/widgets/mbuild.toml"
-P="$S/legacy"
-proj "$P" <<'EOF'
-mb_dep_path("widgets", "../widgets");
-EOF
-drv "$P" ensure
-check "path package with mbuild.toml" has "$S/last.out" "error: ../widgets has mbuild.toml, which is no longer read; it needs an mbuild.mettle"
-P="$S/raize_web"
-proj "$P" </dev/null
-sed -i 's/"raize_web"/"raize"/' "$P/mbuild.mettle"
-P="$S/webapp"
-proj "$P" <<'EOF'
-mb_dep_path("raize_web", "../raize_web");
-EOF
-drv "$P" ensure
-check "path package under another name exits 1" code_is 1
-check "path package under another name" has "$S/last.out" 'error: ../raize_web is package `raize`, not `raize_web`'
-check "... help names the fix" has "$S/last.out" 'help: in mbuild.mettle: mb_dep_path("raize", "../raize_web");'
-check "... no mettle.deps line" sh -c '! grep -qs "^raize_web=" "$0/mettle.deps"' "$P"
-proj "$P" <<'EOF'
-mb_dep_path("raize", "../raize_web");
-EOF
-drv "$P" ensure
-check "the directory name does not matter" code_is 0
-check "... mapped by its package name" has "$P/mettle.deps" "raize=../raize_web"
-proj "$P" <<EOF
-mb_dep_path("raize", "$S/raize_web");
-EOF
-drv "$P" ensure
-check "absolute path dep stays absolute" has "$P/mettle.deps" "raize=$S/raize_web"
-proj "$P" <<'EOF'
-mb_dep("strutil", "v1.0.0");
-mb_replace_path("strutil", "../raize_web");
-EOF
-drv "$P" ensure
-check "path replacement under another name" has "$S/last.out" 'error: ../raize_web is package `raize`, not `strutil`'
-check "... help" has "$S/last.out" 'help: in mbuild.mettle: point mb_replace_path("strutil", ...) at a package named strutil, or remove the replacement'
-rm -rf "$S/badreg" && cp -r "$R" "$S/badreg"
-cp "$R/pkg/strutil/strutil-v1.0.0.toml" "$S/badreg/pkg/textfmt/textfmt-v0.1.0.toml"
-sed -i "s/manifest=.*/manifest=$(sha256sum "$S/badreg/pkg/textfmt/textfmt-v0.1.0.toml" | cut -c1-64)/" "$S/badreg/index/textfmt"
-proj "$P" <<'EOF'
-mb_dep("textfmt", "v0.1.0");
-EOF
-MBUILD_REGISTRY="$S/badreg"
-drv "$P" ensure
-MBUILD_REGISTRY="$R"
-check "registry manifest under another name exits 1" code_is 1
-check "registry manifest under another name" has "$S/last.out" 'textfmt v0.1.0 is package `strutil`, not `textfmt`'
+check "unknown package" has "$S/last.out" "has no package named strutl"
 P="$S/strutil"
 proj "$P" <<'EOF'
 mb_dep("strutil", "v1.0.0");
 EOF
 drv "$P" ensure
 check "a package depending on its own name exits 1" code_is 1
-check "... says so" has "$S/last.out" "error: package strutil depends on a package named strutil (itself)"
+check "... says so" \
+  has "$S/last.out" "error: package strutil depends on a package named strutil (itself)"
 check "... help says to rename" has "$S/last.out" "help: rename one of them"
 proj "$P" <<'EOF'
 mb_dep_path("strutil", "../raize_web");
 EOF
 drv "$P" ensure
 check "a path dependency with its own name exits 1" code_is 1
-check "... says so" has "$S/last.out" "error: package strutil depends on a package named strutil (itself)"
+check "... says so" \
+  has "$S/last.out" "error: package strutil depends on a package named strutil (itself)"
 proj "$P" <<'EOF'
 mb_dep("vecmath", "v0.2.0");
 EOF
 drv "$P" ensure
 check "a registry dependency leading back to it exits 1" code_is 1
-check "... names the chain" has "$S/last.out" "error: package strutil depends on a package named strutil (itself), through mbuild.mettle -> vecmath v0.2.0 -> strutil"
+check "... says so" \
+  has "$S/last.out" "error: package strutil depends on a package named strutil (itself)"
 proj "$S/mid" <<'EOF'
 mb_dep_path("strutil", "../strutil");
 EOF
@@ -405,14 +377,15 @@ mb_dep("apilib", "v1.0.0");
 EOF
 drv "$P" get apilib@v1.1
 check "get partial" has "$P/mbuild.mettle" 'mb_dep("apilib", "v1.1.0");'
-check "get locks" [ "$(lockv "$P" apilib)" = "v1.1.0" ]
+check "get installs" [ "$(lockv "$P" apilib)" = 1.1.0 ]
 drv "$P" get zero
 check "get latest adds" has "$P/mbuild.mettle" 'mb_dep("zero", "v0.2.0");'
-drv "$P" update
-check "update in line" [ "$(lockv "$P" apilib)" = "v1.2.0" ]
+mb "$P" update
+check "update in the major version" [ "$(lockv "$P" apilib)" = 1.2.0 ]
 drv "$P" remove zero
 check "remove" hasnt "$P/mbuild.mettle" '"zero"'
-check "remove: unlocked" [ -z "$(lockline "$P" zero)" ]
+check "remove: not required" [ -z "$(reqv "$P" zero)" ]
+check "remove: not installed" [ -z "$(lockv "$P" zero)" ]
 drv "$P" tidy
 check "tidy drops unused" hasnt "$P/mbuild.mettle" '"apilib"'
 P="$S/apilib"
@@ -428,44 +401,50 @@ fn main() -> int32 { return vm_one(); }' proj "$P" <<'EOF'
 mb_dep("vecmath", "v0.1.0");
 EOF
 drv "$P" ensure
-check "MVS: strutil v1.0.0 under vecmath v0.1.0" [ "$(lockv "$P" strutil)" = v1.0.0 ]
+check "strutil 1.0.0 under vecmath 0.1.0" [ "$(lockv "$P" strutil)" = 1.0.0 ]
 drv "$P" deps --tree
-check "tree: vecmath with its C" has "$S/last.out" '`-- vecmath v0.1.0 (default) [native: C; c libs: m]'
-check "tree: strutil under vecmath" has "$S/last.out" '    `-- strutil v1.0.0 (default)'
+check "tree: vecmath with its C" \
+  has "$S/last.out" '`-- vecmath v0.1.0 (registry) [native: C; c libs: m]'
+check "tree: strutil under vecmath" has "$S/last.out" '    `-- strutil v1.0.0 (registry)'
 drv "$P" get vecmath@v0.2.0
 check "get: mbuild.mettle" has "$P/mbuild.mettle" 'mb_dep("vecmath", "v0.2.0");'
-check "get: strutil moves by MVS" [ "$(lockv "$P" strutil)" = v1.1.0 ]
-check "get: says so" has "$S/last.out" "Updating strutil v1.0.0 -> v1.1.0"
-cp "$P/mbuild.lock" "$S/getup.lock"
+check "get: strutil moves with it" [ "$(lockv "$P" strutil)" = 1.1.0 ]
+check "get: says so" has "$S/last.out" "Installed strutil 1.1.0"
+cp "$P/mettle.package" "$S/getup.package"
 cp "$P/mbuild.mettle" "$S/getup.mettle"
-drv "$P" get strutil@v2.0.0-rc.1
-check "get pre-release of another line exits 1" code_is 1
-check "get pre-release: conflict" has "$S/last.out" "error: strutil is required at incompatible versions:"
-check "get pre-release: the lines" has "$S/last.out" "v2.0.0-rc.1 (line v2) by mbuild.mettle"
-check "get pre-release: restored" has "$S/last.out" "Restored mbuild.mettle and mbuild.lock"
-check "get pre-release: lock unchanged" cmp -s "$P/mbuild.lock" "$S/getup.lock"
-check "get pre-release: mbuild.mettle unchanged" cmp -s "$P/mbuild.mettle" "$S/getup.mettle"
 drv "$P" get strutil@v2
-check "a partial version skips pre-releases" has "$S/last.out" "error: strutil has no stable version v2 (required by the command line); its pre-releases: v2.0.0-rc.1"
-check "and names the full version" has "$S/last.out" "help: a pre-release is selected only by its full version, e.g. strutil@v2.0.0-rc.1"
+check "get of a version the registry lacks exits 1" code_is 1
+check "... and names the versions" \
+  has "$S/last.out" "has no version of strutil that v2 accepts (it has 1.1.0, 1.0.0)"
+check "... mbuild.mettle unchanged" cmp -s "$P/mbuild.mettle" "$S/getup.mettle"
+check "... mettle.package unchanged" cmp -s "$P/mettle.package" "$S/getup.package"
 drv "$P" get strutil@v1
-check "get @v1 takes the highest v1" has "$P/mbuild.mettle" 'mb_dep("strutil", "v1.1.0");'
+check "get @v1 takes the newest v1" has "$P/mbuild.mettle" 'mb_dep("strutil", "v1.1.0");'
 drv "$P" get strutil@v1.9.0
 check "unknown version fails" code_is 1
-check "unknown version lists the versions" has "$S/last.out" "available versions: v1.0.0, v1.1.0, v2.0.0-rc.1"
-# the compiler resolves imports through the mettle.deps mbuild writes.
+check "unknown version lists the versions" \
+  has "$S/last.out" "the registry has no strutil 1.9.0 (it has 1.1.0, 1.0.0)"
+# the compiler resolves imports through the mettle.deps mbuild and mettle pkg write.
 printf 'import "std/io";\nimport "strutil/strutil";\nimport "vecmath/vecmath";\nfn main() -> int32 {\n  println(su_twice(vm_banner()));\n  println(su_version());\n  return 0;\n}\n' >"$P/check.mettle"
 ( cd "$P" && "$METTLE" --build check.mettle -o "$S/check" && "$S/check" ) >"$S/last.out" 2>&1
 check "the compiler resolves through mettle.deps" has "$S/last.out" "vecmath!vecmath!"
 check "and sees the selected strutil" has "$S/last.out" "strutil v1.1.0"
-drv "$P" update
-check "update names the new line" has "$S/last.out" "Newer vecmath v0.3.0 is a new compatibility line (v0.3): \`mbuild update --major vecmath\`"
-check "update stays in the line" has "$P/mbuild.mettle" 'mb_dep("vecmath", "v0.2.0");'
-drv "$P" update --major
-check "update --major" has "$P/mbuild.mettle" 'mb_dep("vecmath", "v0.3.0");'
-check "update --major: says so" has "$S/last.out" "Updating vecmath v0.2.0 -> v0.3.0"
-drv "$P" update
+rm "$P/check.mettle"
+P="$S/upd"
+proj "$P" <<'EOF'
+mb_dep("apilib", "v1.0.0");
+EOF
+mb "$P" update
+check "update stays in the major version" has "$P/mbuild.mettle" 'mb_dep("apilib", "v1.2.0");'
+check "update names the new major version" \
+  has "$S/last.out" "Newer apilib v2.0.0 is a new compatibility line (v2): \`mbuild update --major apilib\`"
+mb "$P" update --major
+check "update --major" has "$P/mbuild.mettle" 'mb_dep("apilib", "v2.0.0");'
+check "update --major: says so" has "$S/last.out" "Updated apilib v1.2.0 -> v2.0.0"
+check "update --major: mettle.package" [ "$(reqv "$P" apilib)" = 2.0.0 ]
+mb "$P" update
 check "then up to date" has "$S/last.out" "Checked dependencies are up to date"
+P="$S/getup"
 cp "$P/mbuild.mettle" "$S/getup.mettle"
 drv "$P" get zero --locked
 check "get --locked fails" code_is 1
@@ -474,11 +453,7 @@ check "get --locked leaves mbuild.mettle" cmp -s "$P/mbuild.mettle" "$S/getup.me
 drv "$P" ensure --locked
 check "ensure --locked passes when nothing changes" code_is 0
 drv "$P" why nothere
-check "why of a non-dependency" has "$S/last.out" "'nothere' is not a dependency of this project (with two arguments, \`mbuild why A B\` asks the compiler)"
-rm -rf "$P/.mbuild"
-MBUILD_HOME="$S/empty-home" drv "$P" ensure --offline
-check "offline with an empty cache fails" code_is 1
-check "offline with an empty cache: the cache error" has "$S/last.out" "error: the index of vecmath from registry default is not in the download cache and --offline forbids fetching it"
+check "why of a non-dependency" has "$S/last.out" "error: nothere is not in the build"
 
 echo "== path packages"
 L="$S/mylib"
@@ -496,9 +471,10 @@ EOF
 drv "$P" ensure
 check "path package: ensure" code_is 0
 check "path package: DepModule" has "$S/last.out" "MOD mylib   registry= path=1 man=1"
-check "its dependencies join the graph" [ "$(lockv "$P" zero)" = v0.1.0 ]
+check "its dependencies are installed" [ "$(lockv "$P" zero)" = 0.1.0 ]
+check "... and required in the root's mettle.package" [ "$(reqv "$P" zero)" = 0.1.0 ]
 check "root mettle.deps names it" has "$P/mettle.deps" "mylib=../mylib"
-check "it gets a mettle.deps" has "$L/mettle.deps" "zero=../pathapp/.mbuild/deps/zero"
+check "it gets a mettle.deps" has "$L/mettle.deps" "zero=../pathapp/.mettle/packages/zero-0.1.0"
 ( cd "$P" && "$METTLE" --build src/main.mettle -o "$S/pathapp.bin" && "$S/pathapp.bin" ) >"$S/last.out" 2>&1
 check "path package: the program runs" has "$S/last.out" "ml=1"
 
@@ -521,11 +497,6 @@ check "adopted: a path package" has "$S/last.out" "MOD foo   registry= path=1 ma
 check "adopted: no warning" hasnt "$S/last.out" "not managed"
 
 echo "== with mbuild"
-if [ -z "${MB:-}" ]; then
-  sh "$here/tools/mcompile.sh" "$here/src/main.mettle" -o "$S/mbuild" >"$S/mbuild.log" 2>&1 || { cat "$S/mbuild.log"; exit 1; }
-  MB="$S/mbuild"
-fi
-mb() { (cd "$1" && shift && "$MB" "$@") >"$S/last.out" 2>&1; echo $? >"$S/last.code"; }
 P="$S/b-app"
 MAIN='import "strutil/strutil";
 import "vecmath/vecmath";
@@ -533,16 +504,16 @@ fn main() -> int32 { return 0; }' proj "$P" <<'EOF'
 mb_dep("vecmath", "v0.2.0");
 EOF
 mb "$P" build
-check "build: auto-add" has "$S/last.out" "Adding strutil v1.1.0 (registry default)"
+check "build: auto-add" has "$S/last.out" "Adding strutil v1.1.0"
 mb "$P" build -v
 check "build: second is Fresh" has "$S/last.out" "Fresh"
-check "build: no resolving" hasnt "$S/last.out" "Resolving"
+check "build: nothing installed" hasnt "$S/last.out" "Installed"
 P="$S/b-nosuch"
 MAIN='import "nosuch/x";
 fn main() -> int32 { return 0; }' proj "$P" </dev/null
 mb "$P" build
 check "build: E0006" has "$S/last.out" "E0006"
-check "build: no registry note" has "$S/last.out" "no registry has a package named nosuch"
+check "build: no registry note" has "$S/last.out" "note: the registry has no package named nosuch"
 L="$S/blib"
 proj "$L" </dev/null
 rm -rf "$L/src"
@@ -561,6 +532,8 @@ check "... no duplicate declaration" hasnt "$S/last.out" "Duplicate declaration"
 echo "== import roots"
 L="$S/mistplot"
 proj "$L" <<'EOF2'
+mb_meta("description", "plots");
+mb_meta("license", "MIT");
 mb_import_root("src");
 EOF2
 rm "$L/src/main.mettle"
@@ -568,6 +541,8 @@ mkdir -p "$L/src/core" "$L/tools" "$L/cmd/render"
 printf 'export fn scale(x: int32) -> int32 { return x * 2; }\n' >"$L/src/core/scale.mettle"
 printf 'import "mistplot/core/scale";\nexport fn plot(x: int32) -> int32 { return scale(x) + 1; }\n' >"$L/src/plot.mettle"
 printf 'export fn gen_x() -> int32 { return 0; }\n' >"$L/tools/gen.mettle"
+printf 'export fn mp_one() -> int32 { return 1; }\n' >"$L/src/mistplot.mettle"
+echo MIT >"$L/LICENSE"
 mb "$L" check
 check "a package imports its own files from its import root" code_is 0
 check "its mettle.deps maps it to the import root" has "$L/mettle.deps" "mistplot=./src"
@@ -605,8 +580,11 @@ printf 'import "std/io";\nimport "mistplot/plot";\nfn main() -> int32 { println(
 mb "$L" registry init "$S/plotreg"
 mb "$L" publish --to "$S/plotreg"
 check "publish a package with an import root" has "$S/last.out" "Published mistplot v0.1.0"
-check "its frozen manifest keeps the import root" has "$S/plotreg/pkg/mistplot/mistplot-v0.1.0.toml" 'import-root = "src"'
-check "the archive keeps the layout" sh -c 'tar -tzf "$0/plotreg/pkg/mistplot/mistplot-v0.1.0.tar.gz" | grep -qx src/core/scale.mettle' "$S"
+check "a release line in the registry" \
+  grep -q "^release${tab}0.1.0${tab}" "$S/plotreg/v1/packages/mistplot.txt"
+check "the archive holds the import root's files at its root" \
+  sh -c 'tar -tf "$0" | sed "s|^\./||" | grep -qx core/scale.mettle' \
+  "$S/plotreg/v1/archives/mistplot-0.1.0.tar"
 rm -r "$L/tools"
 sed -i 's/v0.1.0/v0.1.1/' "$L/mbuild.mettle"
 mb "$L" publish --to "$S/plotreg"
@@ -620,13 +598,13 @@ P="$S/plotreg-app"
 MAIN='import "std/io";
 import "mistplot/plot";
 fn main() -> int32 { println("app {plot(1)}"); return 0; }' proj "$P" <<'EOF2'
-mb_dep("mistplot", "v0.1.1");
+mb_dep("mistplot", "v0.1.0");
 mb_dep_bin("mistplot", "render");
 EOF2
 mb "$P" run
 check "a registry package with an import root" has "$S/last.out" "app 3"
-check "root mettle.deps: the registry package's import root" has "$P/mettle.deps" "mistplot=./.mbuild/deps/mistplot/src"
-check "its own block too" has "$P/.mbuild/deps/mistplot/mettle.deps" "mistplot=./src"
+check "root mettle.deps: the installed package" \
+  has "$P/mettle.deps" "mistplot=.mettle/packages/mistplot-0.1.0"
 check "a registry package's bin is built" has "$S/last.out" "Compiling mistplot/render (linux, debug)"
 check "... beside the project's bins" sh -c '"$0/build/linux/debug/render" | grep -qx "render 11"' "$P"
 mb "$P" deps
@@ -634,15 +612,25 @@ check "deps names the bins built here" has "$S/last.out" "[bins built here: rend
 MBUILD_REGISTRY="$R"
 
 echo "== path dependencies with a version"
+# meta DIR NAME: what publish needs, a description, a license and NAME.mettle
+meta() {
+  sed -i 's|^  mb_package(.*$|&\n  mb_meta("description", "raize");\n  mb_meta("license", "MIT");|' \
+    "$1/mbuild.mettle"
+  echo MIT >"$1/LICENSE"
+  printf 'export fn %s_x() -> int32 { return 1; }\n' "$2" >"$1/$2.mettle"
+}
+# member ARCHIVE FILE: a file of a published archive
+member() { tar -xOf "$1" "$2" 2>/dev/null || tar -xOf "$1" "./$2"; }
 V="$S/raize"
 rm -rf "$V" "$S/pvreg"
 mkdir -p "$V"
 mb "$V" init raize --package
+meta "$V" raize
 for n in core signal; do
   mkdir -p "$V/libs/$n"
   mb "$V/libs/$n" init "raize_$n" --package
+  meta "$V/libs/$n" "raize_$n"
   rm "$V/libs/$n/src/main.mettle"
-  printf 'export fn %s_x() -> int32 { return 1; }\n' "$n" >"$V/libs/$n/src/$n.mettle"
 done
 sed -i 's|^fn deps() {|fn deps() {\n  mb_dep_path_v("raize_core", "../core", "v0.1.0");|' "$V/libs/signal/mbuild.mettle"
 sed -i 's|^fn deps() {|fn deps() {\n  mb_dep_path_v("raize_signal", "libs/signal", "v0.1.0");\n  mb_dep_path_v("raize_core", "libs/core", "v0.1.0");|' "$V/mbuild.mettle"
@@ -650,7 +638,7 @@ mb "$V" build
 check "mb_dep_path_v builds from the path" code_is 0
 mb "$V" deps
 check "deps shows its version and path" sh -c 'grep -qx "raize_signal v0.1.0 (path libs/signal)" "$0" && grep -qx "raize_core v0.1.0 (path libs/core)" "$0"' "$S/last.out"
-check "... and no lock entry" sh -c '! grep -q raize_ "$0/mbuild.lock" 2>/dev/null' "$V"
+check "... and not in mettle.package" sh -c '! grep -q raize_ "$0/mettle.package" 2>/dev/null' "$V"
 sed -i 's/"raize_core", "0.1.0"/"raize_core", "0.0.9"/' "$V/libs/core/mbuild.mettle"
 mb "$V" build
 check "an older path package is an error" eval 'code_is 1 && has "$S/last.out" "error: raize_core: libs/core is v0.0.9, but mbuild.mettle requires v0.1.0"'
@@ -667,15 +655,23 @@ mb "$V/libs/core" publish --to "$S/pvreg"
 mb "$V" publish --to "$S/pvreg" --with-path-deps
 check "--with-path-deps publishes them first" code_is 0
 check "... in dependency order, skipping a published one" sh -c 'grep -E "^ *(Published|Skipping)" "$0" | sed "s/ to .*//; s/: already.*//" | tr -s " " | tr "\n" "|" | grep -qx " Skipping raize_core v0.1.0 (../core)| Published raize_signal v0.1.0| Skipping raize_core v0.1.0 (libs/core)| Published raize v0.1.0|"' "$S/last.out"
-check "the published manifest names versions" sh -c 'grep -qx "raize_signal = \"v0.1.0\"" "$0" && grep -qx "raize_core = \"v0.1.0\"" "$0" && ! grep -q path "$0"' "$S/pvreg/pkg/raize/raize-v0.1.0.toml"
-check "... and so does the path package's" grep -qx 'raize_core = "v0.1.0"' "$S/pvreg/pkg/raize_signal/raize_signal-v0.1.0.toml"
-check "the root archive leaves the nested packages out" sh -c '! tar -tzf "$0/pvreg/pkg/raize/raize-v0.1.0.tar.gz" | grep -q libs/' "$S"
+member "$S/pvreg/v1/archives/raize-0.1.0.tar" mettle.package >"$S/raize.package"
+member "$S/pvreg/v1/archives/raize_signal-0.1.0.tar" mettle.package >"$S/signal.package"
+check "the published mettle.package requires versions" sh -c \
+  'grep -qx "require = raize_core 0.1.0" "$0" && grep -qx "require = raize_signal 0.1.0" "$0"' \
+  "$S/raize.package"
+check "... and so does the path package's" grep -qx "require = raize_core 0.1.0" "$S/signal.package"
+check "the root archive leaves the nested packages out" \
+  sh -c '! tar -tf "$0/pvreg/v1/archives/raize-0.1.0.tar" | grep -q libs/' "$S"
 mkdir -p "$V/integrations/x"
 mb "$V/integrations/x" init raize_x --package
+meta "$V/integrations/x" raize_x
 sed -i 's|mb_package("raize_x", "0.1.0");|mb_package("raize_x", "");\n  mb_version_from("../..");|; s|^fn deps() {|fn deps() {\n  mb_dep_path_v("raize", "../..", "");|' "$V/integrations/x/mbuild.mettle"
 mb "$V/integrations/x" publish --to "$S/pvreg"
 check "mb_version_from: the version of the package there" has "$S/last.out" "Published raize_x v0.1.0"
-check "... and \"\" follows the path package" sh -c 'grep -qx "version = \"v0.1.0\"" "$0" && grep -qx "raize = \"v0.1.0\"" "$0" && ! grep -q version-from "$0"' "$S/pvreg/pkg/raize_x/raize_x-v0.1.0.toml"
+member "$S/pvreg/v1/archives/raize_x-0.1.0.tar" mettle.package >"$S/x.package"
+check "... and \"\" follows the path package" sh -c \
+  'grep -qx "version = 0.1.0" "$0" && grep -qx "require = raize 0.1.0" "$0"' "$S/x.package"
 
 echo "== undeclared transitive dependencies"
 T="$S/tx"
