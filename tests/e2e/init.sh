@@ -313,7 +313,12 @@ cd "$P" || exit 1
 out=$("$D" . new rsite --from webfw@v1.0.0 --opt port=9000 --yes 2>&1); rc=$?
 expect_line "registry: mbuild.mettle line" "$out" "     Created rsite/mbuild.mettle (package \`rsite\`, depends on webfw v1.0.0, sqlite v1.2.0)"
 file_has "registry: mb_dep webfw" rsite/mbuild.mettle 'mb_dep("webfw", "v1.0.0");'
-[ -f "$MBUILD_HOME/init/webfw@v1.0.0/init.rules" ] && ok "registry: extracted into the init cache" || bad "registry: extracted into the init cache" "$out"
+I="$MBUILD_HOME/init/webfw-1.0.0"
+[ -f "$I/.mettle/packages/webfw-1.0.0/init.rules" ] && ok "registry: installed by mettle pkg" \
+  || bad "registry: installed by mettle pkg" "$out"
+file_has "registry: the init project requires webfw" "$I/mettle.package" "require = webfw 1.0.0"
+[ -x "$I/driver/driver" ] && ok "registry: the init driver is built" \
+  || bad "registry: the init driver is built" "$(ls -A "$I")"
 out=$("$D" . new rsite2 --from webfw --yes 2>&1)
 file_has "registry: newest version" rsite2/mbuild.mettle 'mb_dep("webfw", "v1.0.0");'
 
@@ -322,14 +327,12 @@ MB="$T/mbuild"
 if ! sh "$here/tools/mcompile.sh" "$here/src/main.mettle" -o "$MB" > "$T/mbuild.log" 2>&1; then
   bad "mbuild builds" "$(cat "$T/mbuild.log")"
 else
-  # a fresh cache, so the transcript has its Fetching line
   rm -rf "$MBUILD_HOME"
   out=$("$MB" new site --from webfw --opt port=9000 --yes 2>&1); rc=$?
   expect_line "cli new: mbuild.mettle line" "$out" "     Created site/mbuild.mettle (package \`site\`, depends on webfw v1.0.0, sqlite v1.2.0)"
   expect_line "cli new: files line" "$out" "     Created site/src/main.mettle, site/src/routes.mettle, site/static/"
   expect_line "cli new: command line" "$out" "     Command serve: run the dev server on port 9000"
   expect_line "cli new: next line" "$out" "  next: mbuild serve, then open http://localhost:9000"
-  expect_has "cli new: fetch line" "$out" "Fetching webfw v1.0.0 (default)"
   file_has "cli new: routes" site/src/routes.mettle 'return "9000";'
   file_has "cli new: mbuild version" site/src/main.mettle "(mbuild $("$MB" version | cut -d' ' -f2))"
   cd site || exit 1
@@ -338,7 +341,8 @@ else
   expect_has "cli: the program runs" "$out" "site serves on port 9000"
   out=$("$MB" init --from webfw --yes 2>&1)
   expect_has "cli init --from: skips" "$out" "skip src/main.mettle (exists; --force overwrites)"
-  file_has "cli: AGENT.rules lists webfw" AGENT.rules "# webfw v1.0.0: .mbuild/deps/webfw/AGENT.rules"
+  file_has "cli: AGENT.rules lists webfw" AGENT.rules \
+    "# webfw v1.0.0: .mettle/packages/webfw-1.0.0/AGENT.rules"
   cd "$P" || exit 1
 
   mkdir -p tapp/src
@@ -357,12 +361,15 @@ EOF
   printf '# tapp\n' > tapp/AGENT.rules
   cd tapp || exit 1
   out=$("$MB" agents 2>&1)
-  file_has "cli agents: block lists textfmt" AGENT.rules "# textfmt v0.1.0: .mbuild/deps/textfmt/AGENT.rules"
+  file_has "cli agents: block lists textfmt" AGENT.rules \
+    "# textfmt v0.1.0: .mettle/packages/textfmt-0.1.0/AGENT.rules"
   file_lacks "cli agents: not strutil" AGENT.rules "# strutil"
   file_has "cli agents: user text kept" AGENT.rules "# tapp"
   out=$("$MB" agents --all 2>&1)
-  expect_line "cli agents --all: textfmt" "$out" "== textfmt v0.1.0 (.mbuild/deps/textfmt/AGENT.rules)"
-  expect_line "cli agents --all: strutil" "$out" "== strutil v1.1.0 (.mbuild/deps/strutil/AGENT.rules)"
+  expect_line "cli agents --all: textfmt" "$out" \
+    "== textfmt v0.1.0 (.mettle/packages/textfmt-0.1.0/AGENT.rules)"
+  expect_line "cli agents --all: strutil" "$out" \
+    "== strutil v1.1.0 (.mettle/packages/strutil-1.1.0/AGENT.rules)"
   cd "$P" || exit 1
   mkdir -p toff/src
   sed 's/mb_package("tapp", "0.1.0");/mb_package("tapp", "0.1.0");\n  mb_agents(false);/' tapp/mbuild.mettle > toff/mbuild.mettle
@@ -376,6 +383,8 @@ EOF
   rm pub/AGENT.rules
   # a new version: an indexed one stops publish earlier
   sed -i 's/mb_package("webfw", "v1.0.0");/mb_package("webfw", "v1.0.1");/' pub/mbuild.mettle
+  sed -i 's/^  mb_package(.*$/&\n  mb_meta("description", "web");\n  mb_meta("license", "MIT");/' \
+    pub/mbuild.mettle
   cd pub || exit 1
   out=$("$MB" publish --to "$REG" --dry-run 2>&1); rc=$?
   [ $rc -eq 0 ] && ok "cli publish without AGENT.rules works" || bad "cli publish without AGENT.rules works" "$out"
