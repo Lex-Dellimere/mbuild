@@ -41,8 +41,22 @@ wdrv() { wine "$WDRV" "$@" 2>&1 | tr -d '\r'; }
 
 F="$W/fx"
 sh "$here/tests/fixtures/make-registry.sh" "$F" >/dev/null || { echo "fixtures failed"; exit 1; }
-# dep APP NAME VERSION: the fixture package as APP/.mbuild/deps/NAME, frozen manifest included
-dep() { mkdir -p "$1/.mbuild/deps"; cp -r "$F/src/$2-$3" "$1/.mbuild/deps/$2"; }
+# pkg DIR NAME VERSION: the fixture package as DIR, with the manifest.toml its mbuild.mettle
+# declares
+pkg() {
+  cp -r "$F/src/$2-$3" "$1"
+  {
+    printf '[package]\nname = "%s"\nversion = "%s"\n' "$2" "$3"
+    case $2 in
+      vecmath)
+        printf '\n[c]\nsources = ["csrc"]\ninclude = ["csrc/include"]\ncflags = ["-O2"]\n'
+        printf '\n[c.linux]\nlibs = ["m"]\n' ;;
+      cdup*) printf '\n[c]\nsources = ["dup.c"]\n' ;;
+    esac
+  } >"$1/manifest.toml"
+}
+# dep APP NAME VERSION: the fixture package as APP/.mbuild/deps/NAME
+dep() { mkdir -p "$1/.mbuild/deps"; pkg "$1/.mbuild/deps/$2" "$2" "$3"; }
 
 # --- the app: vecmath (C + libm) -> strutil, a vendored library, pkg-config
 APP="$W/app"
@@ -480,7 +494,7 @@ fi
 
 echo "== a replaced package: its directory is a link"
 L="$W/cdup2-local"
-cp -r "$F/src/cdup2-v1.0.0" "$L"
+pkg "$L" cdup2 v1.0.0
 sed -i 's/return 2;/return 5;/' "$L/dup.c"
 R="$W/repl"
 mkdir -p "$R/src"
