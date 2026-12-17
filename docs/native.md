@@ -209,6 +209,9 @@ machine that runs the program needs them installed.
 on windows, `kernel32`, `user32`, `gdi32`, `advapi32` and `ws2_32` need no
 `mb_link_libs`.
 
+data files the program reads at run time go beside it with
+[`mb_bin_files`](project.md#files-beside-a-bin).
+
 ## C compilers
 
 | target | mbuild uses the first of |

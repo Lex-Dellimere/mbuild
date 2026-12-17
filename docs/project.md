@@ -29,10 +29,8 @@ fn deps() {
 fn cmd_install(a: MbArgs*) -> int32 {
   var dir: string = mb_opt(a, "--to", mb_home() + "/.local/bin");
   if (mb_mbuild("build -r -t host") != 0) { return 1; }
-  mb_mkdirs(dir);
-  var dst: string = dir + "/viewer" + mb_exe_ext();
-  if (!mb_copy(mb_out("viewer", mb_os(), "release"), dst)) { mb_fail("cannot copy to " + dst); }
-  mb_say("installed " + dst);
+  if (!mb_ship("viewer", mb_os(), "release", dir)) { mb_fail("cannot copy to " + dir); }
+  mb_say("installed viewer in " + dir);
   return 0;
 }
 
@@ -124,6 +122,7 @@ that shows the line to write. see [dependencies](dependencies.md).
 | `mb_bin(name, main)` | a program built from `main` (relative to the root). |
 | `mb_bin_kind(name, kind, triple)` | `exe` (default), `shared`, `object` or `flat` ([components](components.md#bin-kinds)). |
 | `mb_for_bin(name)` | following `mb_set` calls apply to this bin only. |
+| `mb_bin_files(name, csv)` | files the bin needs at run time, copied beside it ([below](#files-beside-a-bin)). |
 
 without any `mb_bin` or `mb_for_bin`, mbuild finds the programs:
 
@@ -160,6 +159,38 @@ bins:
 error: mb_dep_bin("meosql", "sever"): meosql has no bin `sever`
   help: did you mean `server`? meosql's bins are: server
 ```
+
+### files beside a bin
+
+`mb_bin_files(bin, csv)` names files, relative to the project root, that a
+bin needs at run time. `*` matches within one directory, `**` across
+directories:
+
+```mettle
+  mb_bin("randomassay", "main.mettle");
+  mb_bin_files("randomassay", "rules.as, access.log, config/*.csv");
+```
+
+every build copies them into the bin's output directory for each target and
+profile, under the same paths (`build/linux/debug/config/a.csv`), and only
+when they changed. a file a later build no longer lists is removed from there.
+
+```text
+$ mbuild build
+   Compiling randomassay (linux, debug)
+      Copied 4 files beside randomassay (linux, debug)
+    Finished in 0.1s
+```
+
+a file outside the project, a missing file and a glob that matches nothing
+stop the build before anything compiles:
+
+```text
+error: mb_bin_files("randomassay", "data/*.bin"): data/*.bin matches no file
+```
+
+`mb_ship(bin, target, profile, dir)` copies a built bin and its files into
+`dir`, for an install or dist command (`cmd_install` above can use it).
 
 a package without bins is a library: `mbuild build` and `mbuild check`
 type-check its `.mettle` files at the top and in `src/`, `mbuild test`
@@ -665,6 +696,7 @@ a command named like a built-in can't be reached; `mbuild help` lists it as
 | `mb_root()`, `mb_name()`, `mb_version()` | the project's root, package name and version |
 | `mb_os()`, `mb_exe_ext()` | `"linux"` / `"windows"`, `""` / `".exe"` for the machine running mbuild |
 | `mb_verbose()` | whether `-v` was given |
+| `mb_ship(bin, target, profile, dir)` | copies the bin's output and its [files](#files-beside-a-bin) into `dir`, under the same paths; false when one is missing |
 | `mb_out(bin, target, profile)` | absolute path of the file a bin builds: the executable, `lib<bin>.so` / `<bin>.dll`, `<bin>.o` / `<bin>.obj`, or `<bin>.bin`; a freestanding bin's is under its triple whatever `target` says |
 | `mb_mbuild(args)` | runs this mbuild with `args` (split on spaces) and returns its exit code; nests at most 8 deep |
 

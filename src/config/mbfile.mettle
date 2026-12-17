@@ -1021,6 +1021,7 @@ fn mfx_section(cur: MfxCursor*, c: MfxCall*) -> string {
   }
   if (s_eq(f, "mb_package") || s_eq(f, "mb_meta") || s_eq(f, "mb_publish_include") || s_eq(f, "mb_import_root") || s_eq(f, "mb_toolchain") || s_eq(f, "mb_version_from")) { return "package"; }
   if (s_eq(f, "mb_dep_bin")) { return "dep-bins"; }
+  if (s_eq(f, "mb_bin_files")) { return "bin-files"; }
   if (s_eq(f, "mb_test_bin")) { return "test-bins"; }
   if (s_eq(f, "mb_test_set") || s_eq(f, "mb_test_env")) { return "test." + a0; }
   if (s_eq(f, "mb_test_glob") || s_eq(f, "mb_test_exclude")) { return "tests"; }

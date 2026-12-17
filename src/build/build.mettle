@@ -54,6 +54,7 @@ export struct BinInfo {
   flags: StrList*;
   kind: string;       // "exe" | "shared" | "object" | "flat"
   triple: string;     // "" = the target's; "*-none" = freestanding
+  files: StrList*;    // mb_bin_files: files and globs relative to the root
 }
 
 export struct BinSet {
@@ -376,6 +377,7 @@ fn bx_binset_push(bs: BinSet*, name: string, mainp: string) {
   b.flags = sl_new();
   b.kind = "exe";
   b.triple = s_empty();
+  b.files = sl_new();
   bs->items[bs->n] = b;
   bs->n = bs->n + 1;
 }
@@ -405,7 +407,39 @@ fn bx_default_main(root: string, name: string) -> string {
   return found;
 }
 
+// the bins and their mb_bin_files; a name mb_bin_files gives that is no bin is an error
 export fn build_bins(p: Project*) -> BinSet* {
+  var bs: BinSet* = bx_found_bins(p);
+  var named: StrList* = man_bin_files_bins(p->man);
+  defer free(named);
+  var known: StrList* = bx_bin_names(bs);
+  defer free(known);
+  var i: int64 = 0;
+  while (i < named->len) {
+    var nm: string = sl_get(named, i);
+    i = i + 1;
+    if (!sl_has(known, nm)) {
+      var call: string = "mb_bin_files(\"" + nm + "\", ...)";
+      if (known->len == 0) {
+        fail(call + ": " + p->man->name + " has no bins");
+      }
+      var hint: string = p->man->name + "'s bins are: " + sl_join(known, ", ");
+      var sug: string = man_suggest(nm, known);
+      if (slen(sug) > 0) {
+        hint = "did you mean `" + sug + "`? " + hint;
+      }
+      fail_hint(call + ": " + p->man->name + " has no bin `" + nm + "`", hint);
+    }
+  }
+  var k: int64 = 0;
+  while (k < bs->n) {
+    bs->items[k].files = man_bin_files(p->man, bs->items[k].name);
+    k = k + 1;
+  }
+  return bs;
+}
+
+fn bx_found_bins(p: Project*) -> BinSet* {
   var bs: BinSet* = new BinSet;
   bs->items = (BinInfo*)0;
   bs->n = 0;
@@ -1987,6 +2021,226 @@ fn bx_copy_beside(nl: NatLink*, t: TargetCtx*) {
   }
 }
 
+fn bx_is_glob(pat: string) -> bool {
+  return s_find_byte(pat, 42) >= 0 || s_find_byte(pat, 63) >= 0;
+}
+
+// files below root/rel that glob pat matches, relative to root; dot files and
+// directories and the root's build/ are not entered
+fn bx_glob_walk(root: string, rel: string, pat: string, out: StrList*) {
+  var dir: string = root;
+  if (slen(rel) > 0) {
+    dir = root + "/" + rel;
+  }
+  var files: StrList* = sl_new();
+  var dirs: StrList* = sl_new();
+  if (sys_list_dir(dir, files, dirs)) {
+    var i: int64 = 0;
+    while (i < files->len) {
+      var f: string = p_join(rel, sl_get(files, i));
+      if (!s_starts(sl_get(files, i), ".") && lv_glob_match(pat, f)) {
+        sl_add_uniq(out, f);
+      }
+      i = i + 1;
+    }
+    i = 0;
+    while (i < dirs->len) {
+      var d: string = sl_get(dirs, i);
+      if (!s_starts(d, ".") && !(slen(rel) == 0 && s_eq(d, "build"))) {
+        bx_glob_walk(root, p_join(rel, d), pat, out);
+      }
+      i = i + 1;
+    }
+  }
+  free(files);
+  free(dirs);
+}
+
+// the directories of pat before its first glob segment: "config/*.csv" -> "config"
+fn bx_glob_base(pat: string) -> string {
+  var parts: StrList* = s_split(pat, 47);
+  defer free(parts);
+  var base: string = s_empty();
+  var i: int64 = 0;
+  while (i + 1 < parts->len && !bx_is_glob(sl_get(parts, i))) {
+    base = p_join(base, sl_get(parts, i));
+    i = i + 1;
+  }
+  return base;
+}
+
+// the files b ships beside it, relative to root: its mb_bin_files with the
+// globs expanded. a file outside root, a missing file and a glob without a
+// match are errors
+fn bx_bin_files(root: string, b: BinInfo*) -> StrList* {
+  var out: StrList* = sl_new();
+  var real_root: string = sys_realpath(root);
+  var i: int64 = 0;
+  while (i < b->files->len) {
+    var pat: string = bx_slash(sl_get(b->files, i));
+    i = i + 1;
+    var call: string = "mb_bin_files(\"" + b->name + "\", \"" + pat + "\")";
+    var rel: string = p_clean(pat);
+    if (p_is_abs(pat) || s_eq(rel, "..") || s_starts(rel, "../")) {
+      fail_hint(call + ": " + pat + " is outside the project", "bin `" + b->name + "` ships files from inside " + root + " only");
+    }
+    var found: StrList* = sl_new();
+    if (bx_is_glob(rel)) {
+      bx_glob_walk(root, bx_glob_base(rel), rel, found);
+      if (found->len == 0) {
+        fail(call + ": " + pat + " matches no file");
+      }
+      sl_sort(found);
+    } else if (fs_is_dir(root + "/" + rel)) {
+      fail_hint(call + ": " + pat + " is a directory", "name its files, or a glob: " + rel + "/*");
+    } else if (!fs_is_file(root + "/" + rel)) {
+      fail(call + ": " + pat + " does not exist");
+    } else {
+      sl_push(found, rel);
+    }
+    var k: int64 = 0;
+    while (k < found->len) {
+      var f: string = sl_get(found, k);
+      k = k + 1;
+      var real: string = sys_realpath(root + "/" + f);
+      if (slen(real_root) > 0 && slen(real) > 0 && !p_has_prefix_dir(real, real_root)) {
+        fail_hint(call + ": " + f + " links to " + real + ", outside the project", "bin `" + b->name + "` ships files from inside " + root + " only");
+      }
+      sl_add_uniq(out, f);
+    }
+    free(found);
+  }
+  return out;
+}
+
+// where a build records the files it copied beside bin into out_dir
+fn bx_ship_record(app: Project*, out_dir: string, bin: string) -> string {
+  return app->state_dir + "/bin-files/" + bx_rel(app, out_dir) + "/" + bin;
+}
+
+fn bx_lines(path: string) -> StrList* {
+  var out: StrList* = sl_new();
+  var rd: FsRead = fs_read(path);
+  if (!rd.ok) {
+    return out;
+  }
+  var parts: StrList* = s_split(rd.data, 10);
+  var i: int64 = 0;
+  while (i < parts->len) {
+    var l: string = s_trim(sl_get(parts, i));
+    if (slen(l) > 0) {
+      sl_push(out, l);
+    }
+    i = i + 1;
+  }
+  free(parts);
+  return out;
+}
+
+// another bin's record in the same output directory lists f
+fn bx_ship_shared(rec: string, f: string) -> bool {
+  var dir: string = p_dir(rec);
+  var files: StrList* = sl_new();
+  var dirs: StrList* = sl_new();
+  defer free(files);
+  defer free(dirs);
+  if (!sys_list_dir(dir, files, dirs)) {
+    return false;
+  }
+  var i: int64 = 0;
+  while (i < files->len) {
+    var other: string = dir + "/" + sl_get(files, i);
+    i = i + 1;
+    if (!s_eq(other, rec)) {
+      var l: StrList* = bx_lines(other);
+      var has: bool = sl_has(l, f);
+      free(l);
+      if (has) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// removes dir and its parents up to stop while they are empty
+fn bx_remove_empty_dirs(dir: string, stop: string) {
+  var d: string = dir;
+  while (slen(d) > slen(stop) && p_has_prefix_dir(d, stop)) {
+    var files: StrList* = sl_new();
+    var dirs: StrList* = sl_new();
+    var empty: bool = sys_list_dir(d, files, dirs) && files->len == 0 && dirs->len == 0;
+    free(files);
+    free(dirs);
+    if (!empty) {
+      return;
+    }
+    sys_remove_tree(d);
+    d = p_dir(d);
+  }
+}
+
+// copies b's mb_bin_files from the root of s's project into t's output
+// directory, each only when it changed, and removes the copies the last
+// build there made that b no longer lists
+fn bx_ship_files(s: BxSess*, b: BinInfo*, t: TargetCtx*) {
+  if (s->tests) {
+    return;
+  }
+  var rec: string = bx_ship_record(s->app, t->out_dir, b->name);
+  var files: StrList* = bx_bin_files(s->p->root, b);
+  var old: StrList* = bx_lines(rec);
+  if (files->len == 0 && old->len == 0) {
+    free(files);
+    free(old);
+    return;
+  }
+  var label: string = bx_label(s, b, t);
+  verbose("files of " + label + ": " + sl_join(files, ", "));
+  var copied: int64 = 0;
+  var i: int64 = 0;
+  while (i < files->len) {
+    var f: string = sl_get(files, i);
+    i = i + 1;
+    var src: string = s->p->root + "/" + f;
+    var dst: string = t->out_dir + "/" + f;
+    fs_mkdirs(p_dir(dst));
+    if (fs_copy_if_changed(src, dst)) {
+      verbose("copied " + bx_show(src) + " -> " + bx_show(dst));
+      copied = copied + 1;
+    } else if (!fs_is_file(dst)) {
+      fail("cannot copy " + f + " beside bin `" + b->name + "` (" + bx_show(dst) + ")");
+    }
+  }
+  i = 0;
+  while (i < old->len) {
+    var o: string = sl_get(old, i);
+    i = i + 1;
+    if (!sl_has(files, o) && !bx_ship_shared(rec, o)) {
+      var gone: string = t->out_dir + "/" + o;
+      if (sys_remove_file(gone)) {
+        status("Removed", bx_show(gone) + ": mb_bin_files of " + b->name + " no longer lists it");
+        bx_remove_empty_dirs(p_dir(gone), t->out_dir);
+      }
+    }
+  }
+  if (copied > 0) {
+    var what: string = s_int(copied) + " files";
+    if (copied == 1) {
+      what = "1 file";
+    }
+    status("Copied", what + " beside " + label);
+  }
+  if (files->len == 0) {
+    sys_remove_file(rec);
+  } else {
+    fs_mkdirs(p_dir(rec));
+    fs_write_if_changed(rec, sl_join(files, "\n") + "\n");
+  }
+  free(files);
+  free(old);
+}
+
 // recorded when a test program (by its compile fingerprint) passed
 fn bx_test_pass_stamp(p: Project*, fp: string) -> string {
   return p->state_dir + "/stamps/test-bin-" + fp;
@@ -2538,6 +2792,14 @@ fn bx_compile_units(s: BxSess*, us: BxUnits*, built: StrList*) -> int32 {
     s->cur_nl = nls[ti];
     ti = ti + 1;
   }
+  var ck: int64 = 0;
+  while (ck < us->n && !s->tests) {
+    var cu: BxUnit* = us->items[ck];
+    if (cu->b != (BinInfo*)0 && cu->b->files->len > 0) {
+      free(bx_bin_files(s->p->root, cu->b));
+    }
+    ck = ck + 1;
+  }
   var jobs: BxJob** = (BxJob**)malloc((us->n + 1) * 8);
   var n: int64 = 0;
   var i: int64 = 0;
@@ -2558,6 +2820,14 @@ fn bx_compile_units(s: BxSess*, us: BxUnits*, built: StrList*) -> int32 {
   }
   if (bx_run_jobs(s, jobs, n) != 0) {
     return 1;
+  }
+  i = 0;
+  while (i < us->n) {
+    var su: BxUnit* = us->items[i];
+    if (su->b != (BinInfo*)0 && su->job != (BxJob*)0 && su->job->ok) {
+      bx_ship_files(s, su->b, su->job->t);
+    }
+    i = i + 1;
   }
   i = 0;
   while (i < n) {
@@ -3331,6 +3601,7 @@ export fn build_cmd_live(p: Project*) -> int32 {
   t->out_dir = t->out_dir + "/live";
   fs_mkdirs(t->out_dir);
   bx_copy_beside(nl, t);
+  bx_ship_files(s, u->b, t);
   var outp: string = t->out_dir + "/" + u->b->name + target_exe_ext(t->target);
   if (bx_has_hook(p, "post_build")) {
     // `mettle live` builds and starts in one step: build first so the hook
@@ -3426,6 +3697,7 @@ export fn build_shell_open(p: Project*) -> ShellBuild* {
   t->out_dir = t->out_dir + "/shell";
   fs_mkdirs(t->out_dir);
   bx_copy_beside(nl, t);
+  bx_ship_files(s, u->b, t);
   var sb: ShellBuild* = new ShellBuild;
   sb->p = p;
   sb->m = u->m;
@@ -6143,6 +6415,7 @@ export fn build_cmd_clean(p: Project*) -> int32 {
     bx_remove(p, p->state_dir + "/tmp");
     bx_remove(p, p->state_dir + "/dep-bins");
     bx_remove(p, p->state_dir + "/test-bins");
+    bx_remove(p, p->state_dir + "/bin-files");
   }
   return 0;
 }
@@ -8806,6 +9079,14 @@ fn bx_pub_files(p: Project*) -> StrList* {
     }
   } else {
     bx_pub_walk(p->root, "", out);
+  }
+  var bs: BinSet* = build_bins(p);
+  var bi: int64 = 0;
+  while (bi < bs->n) {
+    var shipped: StrList* = bx_bin_files(p->root, &bs->items[bi]);
+    sl_extend_uniq(out, shipped);
+    free(shipped);
+    bi = bi + 1;
   }
   sl_add_uniq(out, "mbuild.mettle");
   sl_add_uniq(out, "init.rules");

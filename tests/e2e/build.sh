@@ -1111,6 +1111,64 @@ check "a bin name the project has" has 'error: mb_dep_bin("meosql", "sass"): thi
 mb clean
 check "clean removes their state" sh -c 'grep -qF "Removed .mbuild/dep-bins" "$0/last.out" && [ ! -e .mbuild/dep-bins ]' "$S"
 
+echo "== files beside a bin"
+proj "$W/shipper" <<'EOF'
+mb_bin("shipper", "src/main.mettle");
+mb_bin_files("shipper", "rules.as, config/*.csv");
+EOF
+cd "$W/shipper" || exit 1
+cat >> mbuild.mettle <<'EOF'
+
+// install: the release shipper and its files into --to DIR
+fn cmd_install(a: MbArgs*) -> int32 {
+  var dir: string = mb_opt(a, "--to", "inst");
+  if (mb_mbuild("build -r -t host") != 0) { return 1; }
+  if (!mb_ship("shipper", mb_os(), "release", dir)) { mb_fail("cannot ship to " + dir); }
+  return 0;
+}
+EOF
+printf 'fn main() -> int32 {\n  return 0;\n}\n' > src/main.mettle
+mkdir -p config/deep
+printf 'rule 1\n' > rules.as
+printf 'a\n' > config/a.csv
+printf 'b\n' > config/b.csv
+printf 'c\n' > config/deep/c.csv
+printf 'n\n' > config/notes.txt
+mb build
+check "the files are copied beside the bin" sh -c 'cmp -s rules.as build/linux/debug/rules.as && cmp -s config/a.csv build/linux/debug/config/a.csv && cmp -s config/b.csv build/linux/debug/config/b.csv'
+check "... the glob only what it matches" sh -c '[ ! -e build/linux/debug/config/notes.txt ] && [ ! -e build/linux/debug/config/deep ]'
+check "... and the build says so" has "Copied 3 files beside shipper (linux, debug)"
+mb build
+check "unchanged files are not copied again" sh -c 'grep -qF "Fresh shipper (linux, debug)" "$0/last.out" && ! grep -q "Copied" "$0/last.out"' "$S"
+printf 'rule 2\n' > rules.as
+mb build
+check "a changed file is copied" sh -c 'grep -qF "Copied 1 file beside shipper (linux, debug)" "$0/last.out" && grep -qx "rule 2" build/linux/debug/rules.as' "$S"
+mb build -r
+check "every profile gets them" sh -c 'grep -qF "Copied 3 files beside shipper (linux, release)" "$0/last.out" && cmp -s config/b.csv build/linux/release/config/b.csv' "$S"
+mb build -t riscv64-linux
+check "every target gets them" sh -c 'cmp -s rules.as build/riscv64-linux/debug/rules.as && cmp -s config/a.csv build/riscv64-linux/debug/config/a.csv'
+sed -i 's|"rules.as, config/\*.csv"|"rules.as, config/**/*.csv"|' mbuild.mettle
+mb install --to "$W/shipper-inst"
+check "mb_ship installs the bin and its files" sh -c '[ -x "$0/shipper" ] && cmp -s config/deep/c.csv "$0/config/deep/c.csv" && cmp -s rules.as "$0/rules.as"' "$W/shipper-inst"
+sed -i 's|"rules.as, config/\*\*/\*.csv"|"rules.as"|' mbuild.mettle
+mb build
+check "a file no longer listed is removed" sh -c 'grep -qF "Removed build/linux/debug/config/a.csv: mb_bin_files of shipper no longer lists it" "$0/last.out" && [ ! -e build/linux/debug/config ] && [ -f build/linux/debug/rules.as ]' "$S"
+shipfail() {
+  sed -i "s|mb_bin_files(.*);|mb_bin_files($1);|" mbuild.mettle
+  mb build --force
+  check "$2" sh -c 'grep -qF -- "$1" "$0/last.out" && [ "$(cat "$0/last.code")" = 1 ] && ! grep -q "Compiling" "$0/last.out"' "$S" "$3"
+}
+printf 'secret\n' > ../secret.txt
+shipfail '"shipper", "../secret.txt"' "a file outside the project" 'error: mb_bin_files("shipper", "../secret.txt"): ../secret.txt is outside the project'
+shipfail '"shipper", "/etc/hostname"' "an absolute path" 'error: mb_bin_files("shipper", "/etc/hostname"): /etc/hostname is outside the project'
+ln -sf ../secret.txt link.txt
+shipfail '"shipper", "link.txt"' "a link out of the project" 'link.txt links to '
+shipfail '"shipper", "missing.as"' "a missing file" 'error: mb_bin_files("shipper", "missing.as"): missing.as does not exist'
+shipfail '"shipper", "data/*.bin"' "a glob without a match" 'error: mb_bin_files("shipper", "data/*.bin"): data/*.bin matches no file'
+shipfail '"shiper", "rules.as"' "a bin the project lacks" 'error: mb_bin_files("shiper", ...): shipper has no bin `shiper`'
+mb clean
+check "clean drops the record of the copies" test ! -e .mbuild/bin-files
+
 echo "== the compiler's input list (--emit-deps)"
 # D/bin/mettle lists --emit-deps in --help, takes --emit-deps FILE off the command line and writes
 # $DEPS_LIST there (the files the "compile" read), then runs the real compiler
