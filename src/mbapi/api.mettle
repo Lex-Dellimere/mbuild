@@ -754,6 +754,20 @@ export fn mb_bin_kind(name: string, kind: string, triple: string) {
   }
 }
 
+// files bin needs at run time, copied beside it on every build under the same paths: "rules.as, config/*.csv".
+export fn mb_bin_files(bin: string, csv: string) {
+  var parts: MbiList* = mbi_split(csv, 44);
+  defer free(parts);
+  var i: int64 = 0;
+  while (i < parts->len) {
+    var f: string = mbi_trim(parts->items[i]);
+    if (mbi_len(f) > 0) {
+      mbi_append("bin-files", bin, mbi_quote(f));
+    }
+    i = i + 1;
+  }
+}
+
 // a program `mbuild test` builds and runs; exit 0 passes ("" = tests/<name>_test.mettle).
 export fn mb_test_bin(name: string, main: string) {
   mbi_put("test-bins", name, mbi_quote(main));
@@ -1176,6 +1190,34 @@ export fn mb_out(bin: string, target: string, profile: string) -> string {
     t = triple;
   }
   return mb_root() + "/build/" + t + "/" + profile + "/" + mbi_out_name(bin, kind, triple, t);
+}
+
+// copies a built bin and the files its last build copied beside it (mb_bin_files) into dir, under
+// the same paths; false when one is missing.
+export fn mb_ship(bin: string, target: string, profile: string, dir: string) -> bool {
+  mbi_refuse("mb_ship");
+  var out: string = mb_out(bin, target, profile);
+  var cut: int64 = mbi_len(out) - 1;
+  while (cut > 0 && mbi_sub(out, cut, cut + 1) != "/") {
+    cut = cut - 1;
+  }
+  var out_dir: string = mbi_sub(out, 0, cut);
+  if (!mb_copy(out, dir + "/" + mbi_sub(out, cut + 1, mbi_len(out)))) {
+    return false;
+  }
+  var root: string = mb_root();
+  var rel: string = mbi_sub(out_dir, mbi_len(root) + 1, mbi_len(out_dir));
+  var lines: MbiList* = mbi_split(mb_read(root + "/.mbuild/bin-files/" + rel + "/" + bin), 10);
+  defer free(lines);
+  var i: int64 = 0;
+  while (i < lines->len) {
+    var f: string = mbi_trim(lines->items[i]);
+    if (mbi_len(f) > 0 && !mb_copy(out_dir + "/" + f, dir + "/" + f)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
 }
 
 // the file a bin of kind writes for target t (as mbuild names it).

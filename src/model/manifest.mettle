@@ -114,6 +114,7 @@ export struct Manifest {
   import_root: string;    // [package] import-root, cleaned ("" = the package directory)
   version_from: string;   // [package] version-from (mb_version_from), as written; "" = none
   dep_bins: StrList*;     // [dep-bins] as "dep=bin", in call order
+  bin_files: StrList*;    // [bin-files] as "bin=pattern", in call order
   test_bins: StrList*;    // [test-bins] as "name=main", in file order
   services: ServiceSpec*; // in declaration order
   nservices: int64;
@@ -653,7 +654,7 @@ fn mnx_is_named(section: string, head: string) -> bool {
 }
 
 fn mnx_section_known(section: string) -> bool {
-  if (sl_has(mnx_list("package build live doc dependencies c c.linux c.windows link link.linux link.windows replace tools rules dep-bins test-bins tests test-cmds"), section)) {
+  if (sl_has(mnx_list("package build live doc dependencies c c.linux c.windows link link.linux link.windows replace tools rules dep-bins bin-files test-bins tests test-cmds"), section)) {
     return true;
   }
   if (s_starts(section, "test.") && slen(section) > 5) {
@@ -679,7 +680,7 @@ fn mnx_section_suggestion(section: string) -> string {
   if (s_eq(section, "bin") || s_eq(section, "profile") || s_eq(section, "component") || s_eq(section, "registry")) {
     return "[" + section + ".NAME]";
   }
-  var plain: StrList* = mnx_list("package build dependencies c c.linux c.windows link link.linux link.windows rules dep-bins test-bins");
+  var plain: StrList* = mnx_list("package build dependencies c c.linux c.windows link link.linux link.windows rules dep-bins bin-files test-bins");
   var sug: string = man_suggest(section, plain);
   free(plain);
   if (slen(sug) > 0) {
@@ -738,7 +739,7 @@ fn mnx_unknowns(m: Manifest*) {
         msg = msg + " (did you mean " + sug + "?)";
       }
       mnx_warn(m, mnx_section_line(m->doc, sec), msg);
-    } else if (!s_eq(sec, "dependencies") && !s_starts(sec, "dependencies.") && !s_eq(sec, "dep-bins") && !s_eq(sec, "test-bins") && !s_eq(sec, "test-cmds") && !s_starts(sec, "test.")) {
+    } else if (!s_eq(sec, "dependencies") && !s_starts(sec, "dependencies.") && !s_eq(sec, "dep-bins") && !s_eq(sec, "bin-files") && !s_eq(sec, "test-bins") && !s_eq(sec, "test-cmds") && !s_starts(sec, "test.")) {
       if (s_eq(sec, "tools")) {
         mnx_warn(m, mnx_section_line(m->doc, sec), "[tools] is machine-specific: move it to mbuild.local.mettle");
       }
@@ -1844,6 +1845,24 @@ fn mnx_comps(m: Manifest*) {
   }
 }
 
+// [bin-files] bin = ["file or glob", ...]; build_bins checks the bin names.
+fn mnx_bin_files(m: Manifest*) {
+  var bins: StrList* = toml_keys(m->doc, "bin-files");
+  var i: int64 = 0;
+  while (i < bins->len && slen(m->error) == 0) {
+    var bin: string = sl_get(bins, i);
+    i = i + 1;
+    var pats: StrList* = mnx_strs(m, "bin-files", bin);
+    var k: int64 = 0;
+    while (k < pats->len) {
+      sl_push(m->bin_files, bin + "=" + sl_get(pats, k));
+      k = k + 1;
+    }
+    free(pats);
+  }
+  free(bins);
+}
+
 // [dep-bins] dep = ["bin", ...]: each dep must be a dependency.
 fn mnx_dep_bins(m: Manifest*) {
   var deps: StrList* = toml_keys(m->doc, "dep-bins");
@@ -2503,6 +2522,7 @@ export fn man_empty(dir: string, name: string) -> Manifest* {
   m->import_root = s_empty();
   m->version_from = s_empty();
   m->dep_bins = sl_new();
+  m->bin_files = sl_new();
   m->test_bins = sl_new();
   m->services = (ServiceSpec*)0;
   m->nservices = 0;
@@ -2642,6 +2662,7 @@ export fn man_parse(doc: Toml*, dir: string) -> Manifest* {
   mnx_comps(m);
   mnx_rules(m);
   mnx_dep_bins(m);
+  mnx_bin_files(m);
   mnx_test_bins(m);
   mnx_services(m);
   mnx_boards(m);
@@ -3086,6 +3107,33 @@ export fn man_include_dirs(m: Manifest*, dir: string) -> StrList* {
     i = i + 1;
   }
   return out;
+}
+
+// the files and globs [bin-files] lists for bin, relative to the package, in call order.
+export fn man_bin_files(m: Manifest*, bin: string) -> StrList* {
+  var l: StrList* = sl_new();
+  var prefix: string = bin + "=";
+  var i: int64 = 0;
+  while (i < m->bin_files->len) {
+    var e: string = sl_get(m->bin_files, i);
+    if (s_starts(e, prefix)) {
+      sl_push(l, s_from(e, slen(prefix)));
+    }
+    i = i + 1;
+  }
+  return l;
+}
+
+// the bins [bin-files] names, in file order.
+export fn man_bin_files_bins(m: Manifest*) -> StrList* {
+  var l: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < m->bin_files->len) {
+    var e: string = sl_get(m->bin_files, i);
+    sl_add_uniq(l, s_sub(e, 0, s_find_byte(e, 61)));
+    i = i + 1;
+  }
+  return l;
 }
 
 // the bins of dependency dep that [dep-bins] names, in call order.
