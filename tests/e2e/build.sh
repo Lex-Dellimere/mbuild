@@ -30,8 +30,8 @@ unit() { if out=$(METTLE="$METTLE" TMPDIR="$S" sh "$here/tools/mcheck.sh" "$here
 # the bootstrap (mettle builds mbuild0, mbuild0 builds mbuild and mbuild-shell) runs beside the rest; checked at the end
 B="$S/bootstrap"
 mkdir -p "$B"
-cp -r "$here/src" "$here/lib" "$here/cmd" "$here/tools" "$here/mbuild.mettle" "$here/mbuild.lock" "$B/"
-mkdir -p "$B/.mbuild" && cp -r "$here/.mbuild/deps" "$here/.mbuild/deps.stamp" "$B/.mbuild/"
+cp -r "$here/src" "$here/lib" "$here/cmd" "$here/tools" "$here/mbuild.mettle" "$B/"
+cp -r "$here/mettle.package" "$here/mettle.lock" "$here/.mettle" "$B/"
 bmode=release; bflag=-r
 case " ${MBTEST_MODES:-debug release} " in *" release "*) ;; *) bmode=debug; bflag="" ;; esac
 ( cd "$B" && unset MBUILD_REGISTRY && METTLE="$METTLE" sh tools/bootstrap.sh && MBUILD_HOME="$S/home-bootstrap" ./mbuild0 build $bflag -t host; echo $? >"$S/boot.code" ) >"$S/boot.out" 2>&1 &
@@ -479,7 +479,7 @@ check "live runs the post-build hook before the program" sh -c 'grep -qx "post l
 # --- publish, yank, registry
 mkdir -p "$W/pkg" && cd "$W/pkg"
 "$MB" registry init "$S/reg-$mode" >"$S/last.out" 2>&1
-check "registry init" test -f "$S/reg-$mode/registry.toml"
+check "registry init" test -f "$S/reg-$mode/v1/index.txt"
 cat > mbuild.mettle <<'EOF'
 import "mbuild/api";
 
@@ -494,7 +494,9 @@ rm mbuild.mettle
 mb init strx --package --agent-rules
 check "init --package --agent-rules: AGENT.rules" test -f AGENT.rules
 check "init --package: fn deps()" grep -qx "fn deps() {" mbuild.mettle
-printf 'import "mbuild/api";\n\nfn project() {\n  mb_package("strx", "1.0.0");\n}\n' > mbuild.mettle
+printf 'import "mbuild/api";\n\nfn project() {\n  mb_package("strx", "1.0.0");\n%b}\n' \
+  '  mb_meta("description", "strings");\n  mb_meta("license", "MIT");\n' > mbuild.mettle
+echo MIT > LICENSE
 rm -f src/main.mettle
 printf '# strx\n# >>> mbuild: AGENT.rules of this project'"'"'s dependencies (generated)\n# x\n# <<< mbuild\n' >> AGENT.rules
 mkdir -p libs/inner libs/kept
@@ -523,7 +525,7 @@ rm ../outside.txt
 cp "$S/mbuild.mettle.keep" mbuild.mettle
 mb publish --to "$S/reg-$mode"
 check "publish transcript" sh -c 'grep -qF "Packaging strx v1.0.0" "$0/last.out" && grep -qF "Published strx v1.0.0 to" "$0/last.out" && grep -qF "next: upload" "$0/last.out"' "$S"
-mkdir -p "$S/unpack-$mode" && tar -xzf "$S/reg-$mode/pkg/strx/strx-v1.0.0.tar.gz" -C "$S/unpack-$mode"
+mkdir -p "$S/unpack-$mode" && tar -xf "$S/reg-$mode/v1/archives/strx-1.0.0.tar" -C "$S/unpack-$mode"
 check "published AGENT.rules has no block" sh -c '! grep -q ">>> mbuild" "$0/unpack-'$mode'/AGENT.rules"' "$S"
 check "nested package left out" [ ! -e "$S/unpack-$mode/libs/inner" ]
 check "plain subdir packed" [ -f "$S/unpack-$mode/libs/kept/k.mettle" ]
@@ -542,15 +544,17 @@ printf 'export fn strx_a() -> int32 { return 1; }\nexport fn strx_c() -> int32 {
 mb publish --to "$S/reg-$mode" --dry-run
 check "added exports in a patch: warning" has "warning: strx v1.1.1 adds exports with only a patch bump over v1.1.0"
 mb -q publish --to "$S/reg-$mode"
-check "-q publish publishes" [ -f "$S/reg-$mode/pkg/strx/strx-v1.1.1.tar.gz" ]
+check "-q publish publishes" [ -f "$S/reg-$mode/v1/archives/strx-1.1.1.tar" ]
 check "-q publish: no status or next line" sh -c '! grep -q "Published\|next:" "$0/last.out"' "$S"
 mb yank strx@v1.1.0 --to "$S/reg-$mode"
-check "yank" grep -q "v1.1.0 .*yanked" "$S/reg-$mode/index/strx"
+check "yank" grep -q "^release$(printf '\t')1.1.0$(printf '\t').*$(printf '\t')yanked" \
+  "$S/reg-$mode/v1/packages/strx.txt"
 mb yank strx@v1.1.1 --to "$S/reg-$mode"
 sed -i 's/1.1.1/1.1.2/' mbuild.mettle
 printf 'export fn strx_a() -> int32 { return 1; }\n' > strx.mettle
 mb publish --to "$S/reg-$mode" --dry-run
-check "a break against a yanked version is reported" has "strx v1.1.2 breaks the API of v1.1.1, yanked (inside line"
+check "a break against a yanked version is reported" \
+  has "strx v1.1.2 breaks the API of v1.1.1 (inside line"
 mb yank strx@v1.1.1 --to "$S/reg-$mode" --undo
 mkdir -p "$W/user/src" && cd "$W/user"
 printf 'import "mbuild/api";\n\nfn project() {\n  mb_package("user", "0.1.0");\n}\n\nfn deps() {\n  mb_dep("strx", "v1.0.0");\n}\n' > mbuild.mettle
@@ -558,7 +562,7 @@ printf 'import "std/io";\nimport "strx/strx";\nfn main() -> int32 { print("a={st
 MBUILD_REGISTRY="$S/reg-$mode" "$MB" run >"$S/last.out" 2>&1
 check "a user of the published package builds and runs" has "a=1"
 MBUILD_REGISTRY="$S/reg-$mode" "$MB" outdated >"$S/last.out" 2>&1
-check "yanked version not offered" hasnt "v1.1.0"
+check "yanked version not offered" hasnt "1.1.0"
 
 # --- a manifest warning is printed once per command
 mkdir -p "$W/warn/src" && cd "$W/warn"
@@ -983,22 +987,25 @@ EOF
 cd "$W/dry" || exit 1
 printf 'import "apilib/apilib";\nfn main() -> int32 { return al_mul(1, 2) - 2; }\n' > src/main.mettle
 mb build
-cp mbuild.mettle "$S/dry.mettle"; cp mbuild.lock "$S/dry.lock"
+cp mbuild.mettle "$S/dry.mettle"; cp mettle.package "$S/dry.package"; cp mettle.lock "$S/dry.lock"
 mb update --dry-run
 check "dry-run: Would update" has "Would update apilib v1.0.0 -> v1.2.0"
 check "dry-run: API report" has "API changes from v1.0.0 to v1.2.0 (inside line v1, which should not break):"
-check "dry-run: nothing written" sh -c 'cmp -s mbuild.mettle "$0/dry.mettle" && cmp -s mbuild.lock "$0/dry.lock"' "$S"
+check "dry-run: nothing written" sh -c 'cmp -s mbuild.mettle "$0/dry.mettle" &&
+  cmp -s mettle.package "$0/dry.package" && cmp -s mettle.lock "$0/dry.lock"' "$S"
 mb get apilib@v1.2.0
 check "get: breaks this project" sh -c 'grep -qF "error: apilib v1.2.0 breaks this project:" "$0/last.out" && [ "$(cat "$0/last.code")" = 1 ]' "$S"
 check "get: the error" has "    src/main.mettle:2: Undefined function 'al_mul' (E0003)"
-check "get: Restored" has "  Restored mbuild.mettle and mbuild.lock"
+check "get: Restored" has "  Restored mbuild.mettle, mettle.package and mettle.lock"
 check "get: help" has "help: stay on v1.0.0 (\`mbuild get apilib@v1.0.0\`), or take it and fix the code: \`mbuild get apilib@v1.2.0 --no-verify\`"
-check "get: restored" sh -c 'cmp -s mbuild.mettle "$0/dry.mettle" && cmp -s mbuild.lock "$0/dry.lock"' "$S"
+check "get: restored" sh -c 'cmp -s mbuild.mettle "$0/dry.mettle" &&
+  cmp -s mettle.package "$0/dry.package" && cmp -s mettle.lock "$0/dry.lock"' "$S"
 mb get apilib@v1.2.0 --no-verify
 check "get --no-verify takes it" grep -qF 'mb_dep("apilib", "v1.2.0");' mbuild.mettle
-cp mbuild.lock "$S/dry.lock"
+cp mettle.lock "$S/dry.lock"
 mb update --locked
-check "update --locked refuses" sh -c 'grep -qF -- "--locked forbids it" "$0/last.out" && cmp -s mbuild.lock "$0/dry.lock"' "$S"
+check "update --locked refuses" sh -c \
+  'grep -qF -- "--locked forbids it" "$0/last.out" && cmp -s mettle.lock "$0/dry.lock"' "$S"
 
 echo "== why, outdated, clashes, minimum Mettle"
 proj "$W/why" <<'EOF'
@@ -1009,13 +1016,16 @@ cd "$W/why" || exit 1
 printf 'import "vecmath/vecmath";\nimport "strutil/strutil";\nfn main() -> int32 { return vm_one() - 1; }\n' > src/main.mettle
 mb build
 mb why strutil
-check "why NAME" has "strutil v1.1.0 (selected: the highest of the versions required)"
-check "why NAME: imported by" has "vecmath v0.2.0: vecmath.mettle:1"
+check "why NAME" has "strutil v1.1.0 (registry)"
+check "why NAME: required by" sh -c \
+  'grep -qx "  mbuild.mettle (v1.0.0)" "$0" && grep -qx "  vecmath 0.2.0 (1.1.0)" "$0"' \
+  "$S/last.out"
+check "why NAME: imported by" has "  src/main.mettle"
 mb why main vm_one
 check "why A B reaches the compiler" hasnt "is not a dependency"
 mb outdated
 tr -s ' ' <"$S/last.out" >"$S/outd.txt"; cp "$S/outd.txt" "$S/last.out"
-check "outdated: vecmath row" has "vecmath v0.2.0 - v0.3.0 (new line) mbuild.mettle"
+check "outdated: vecmath row" has "vecmath 0.2.0 0.3.0 - mbuild.mettle"
 proj "$W/clash" <<'EOF'
 mb_dep("clash1", "v1.0.0");
 mb_dep("clash2", "v1.0.0");
@@ -1024,8 +1034,9 @@ cd "$W/clash" || exit 1
 printf 'import "clash1/clash1";\nimport "clash2/clash2";\nfn main() -> int32 { return clash_name(); }\n' > src/main.mettle
 mb build
 check "clash: fails" code_is 1
-check "clash: note" has "note: \`clash_name\` is exported by both clash2 (clash2.mettle:1) and clash1 (clash1.mettle:1); plain imports share one namespace"
-check "clash: help" has "help: import one of them under a name: import \"clash1/clash1\" as clash1;"
+check "clash: note" has "note: \`clash_name\` is exported by both clash1 (clash1.mettle:1) and \
+clash2 (clash2.mettle:1); plain imports share one namespace"
+check "clash: help" has "help: import one of them under a name: import \"clash2/clash2\" as clash2;"
 proj "$W/needy" <<'EOF'
 mb_dep("needs", "v1.0.0");
 EOF
@@ -1033,8 +1044,7 @@ cd "$W/needy" || exit 1
 printf 'import "needs/needs";\nfn main() -> int32 { return needs_val() - 9; }\n' > src/main.mettle
 mb build
 check "needs a newer Mettle: fails" code_is 1
-check "needs a newer Mettle: error" has "error: needs v1.0.0 needs Mettle v0.99.0 or newer; the linux compiler is"
-check "needs: the newest supporting version" has "or require needs v0.9.0, the newest version that supports Mettle"
+check "needs a newer Mettle: mettle pkg refuses it" has "error: mettle pkg install: needs 1.0.0"
 sed -i 's/v1.0.0/v0.9.0/' mbuild.mettle
 mb build
 check "needs v0.9.0 builds" code_is 0
