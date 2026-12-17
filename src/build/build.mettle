@@ -1073,7 +1073,6 @@ fn bx_unit_ctx(s: BxSess*, u: BxUnit*) -> GraphCtx* {
   if (slen(gen) > 0) {
     sl_push(c->includes, gen);
   }
-  sl_push(c->includes, s->ds->include_dir);
   sl_extend(c->includes, s->ds->includes);
   c->cwd = s->p->root;
   var board: string = s_empty();
@@ -1149,6 +1148,20 @@ fn bx_import_package(s: BxSess*, from: string, imp: string) -> string {
   return first;
 }
 
+// an import in the project's own files of a registry package that another
+// package brought in: mettle.deps maps it only once the project requires it
+fn bx_indirect_import(s: BxSess*, at: int64, from: string, imp: string) -> bool {
+  var dm: DepModule* = &s->ds->mods[at];
+  if (dm->is_path || slen(dm->version) == 0 || !s->p->has_manifest) {
+    return false;
+  }
+  if (bx_dep_of_file(s->ds, from) >= 0 || man_dep_find(s->p->man, dm->module) != (DepSpec*)0) {
+    return false;
+  }
+  var rest: string = bx_rest_in_dep(dm, imp);
+  return slen(rest) == 0 || fs_is_file(dm->dir + "/" + rest + ".mettle");
+}
+
 // packages named by imports that did not resolve and that are not selected
 // already (an import into a selected package is a wrong file name)
 fn bx_missing_packages(s: BxSess*, us: BxUnits*) -> StrList* {
@@ -1159,7 +1172,9 @@ fn bx_missing_packages(s: BxSess*, us: BxUnits*) -> StrList* {
     var k: int64 = 0;
     while (k < g->missing->len) {
       var imp: string = sl_get(g->missing, k);
-      if (s_eq(sl_get(g->missing_kinds, k), "import") && bx_dep_of_import(s->ds, imp) < 0) {
+      var at: int64 = bx_dep_of_import(s->ds, imp);
+      var addable: bool = at < 0 || bx_indirect_import(s, at, sl_get(g->missing_from, k), imp);
+      if (s_eq(sl_get(g->missing_kinds, k), "import") && addable) {
         var name: string = bx_import_package(s, sl_get(g->missing_from, k), imp);
         if (slen(name) > 0) {
           sl_add_uniq(names, name);
@@ -1428,8 +1443,6 @@ fn bx_add_include(c: Cmd*, p: Project*, ds: DepState*, gen: string) {
     cmd_arg(c, "-I");
     cmd_path(c, bx_rel(p, gen));
   }
-  cmd_arg(c, "-I");
-  cmd_path(c, bx_rel(p, ds->include_dir));
   var i: int64 = 0;
   while (i < ds->includes->len) {
     cmd_arg(c, "-I");
@@ -3456,7 +3469,6 @@ export fn build_shell_open(p: Project*) -> ShellBuild* {
   if (slen(bx_unit_gen(u)) > 0) {
     sl_push(sb->includes, bx_unit_gen(u));
   }
-  sl_push(sb->includes, s->ds->include_dir);
   sl_extend(sb->includes, s->ds->includes);
   var c: Cmd* = tc_cmd(u->m);
   var st: Settings* = bx_add_flags(c, s, u);
@@ -6593,7 +6605,6 @@ export fn build_used_modules(p: Project*, ds: DepState*) -> StrList* {
   ctxs[1] = graph_ctx_new("windows", s_empty());
   var ci: int64 = 0;
   while (ci < 2) {
-    sl_push(ctxs[ci]->includes, ds->include_dir);
     sl_extend(ctxs[ci]->includes, ds->includes);
     ctxs[ci]->cwd = p->root;
     ci = ci + 1;
@@ -8895,6 +8906,46 @@ fn bx_pub_manifest_text(m: Manifest*, text: string) -> string {
   return out;
 }
 
+// with an import root, .mettle files outside it and the bins stay home: at
+// the archive's root they would be importable and count as API
+fn bx_pub_outside_root(m: Manifest*, files: StrList*) -> StrList* {
+  var root: string = m->import_root;
+  if (slen(root) == 0) {
+    return files;
+  }
+  var keep: StrList* = sl_of(root);
+  sl_push(keep, "cmd");
+  var b: int64 = 0;
+  while (b < m->nbins) {
+    var main: string = m->bins[b].main;
+    b = b + 1;
+    if (s_starts(main, m->dir + "/")) {
+      main = s_from(main, slen(m->dir) + 1);
+    }
+    if (s_contains(main, "/")) {
+      sl_push(keep, p_dir(main));
+    }
+  }
+  var out: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < files->len) {
+    var rel: string = sl_get(files, i);
+    i = i + 1;
+    var inside: bool = s_eq(rel, "mbuild.mettle") || !s_ends(rel, ".mettle");
+    var k: int64 = 0;
+    while (k < keep->len && !inside) {
+      inside = s_starts(rel, sl_get(keep, k) + "/");
+      k = k + 1;
+    }
+    if (inside) {
+      sl_push(out, rel);
+    }
+  }
+  free(keep);
+  free(files);
+  return out;
+}
+
 fn bx_pub_has_registry_deps(m: Manifest*) -> bool {
   var i: int64 = 0;
   while (i < m->ndeps) {
@@ -9334,7 +9385,7 @@ export fn build_cmd_publish(p: Project*) -> int32 {
     sl_push(reqs, s_sub(pin, 0, peq) + " " + mp_bare(s_from(pin, peq + 1)));
     i = i + 1;
   }
-  var files: StrList* = bx_pub_files(p);
+  var files: StrList* = bx_pub_outside_root(m, bx_pub_files(p));
   defer free(files);
   var manifest: string = mp_package_text(m, reqs);
   var stage: string = p->state_dir + "/tmp/publish/" + name;

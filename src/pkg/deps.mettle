@@ -699,6 +699,15 @@ fn dx_requires(cx: DxCx*) -> StrList* {
     }
     sl_push(out, name + " " + want);
   }
+  i = 0;
+  while (i < p->man->nreplaces) {
+    var rv: ReplaceSpec* = &p->man->replaces[i];
+    i = i + 1;
+    if (slen(rv->path) == 0 && sv_is(rv->version) && !sl_has(done, rv->module)) {
+      sl_push(done, rv->module);
+      sl_push(out, rv->module + " " + mp_bare(rv->version));
+    }
+  }
   free(names);
   free(specs);
   free(froms);
@@ -921,6 +930,27 @@ struct DxBlock {
 // the DepState for the installed registry packages, the path packages and
 // the path replacements; writes the mettle.deps blocks of the root, every
 // path package and every path replacement
+// man with the requires of the mettle.package in dir that it does not declare
+fn dx_with_requires(man: Manifest*, dir: string, name: string) -> Manifest* {
+  var reqs: StrList* = mp_requires(dir);
+  var m: Manifest* = man;
+  var i: int64 = 0;
+  while (i < reqs->len) {
+    var rq: string = sl_get(reqs, i);
+    var sp: int64 = s_find_byte(rq, 32);
+    var rname: string = s_sub(rq, 0, sp);
+    i = i + 1;
+    if (m == (Manifest*)0) {
+      m = man_empty(dir, name);
+    }
+    if (man_dep_find(m, rname) == (DepSpec*)0) {
+      man_add_dep(m, rname, "v" + s_from(rq, sp + 1));
+    }
+  }
+  free(reqs);
+  return m;
+}
+
 fn dx_finish(cx: DxCx*) -> DepState* {
   var p: Project* = cx->p;
   var ds: DepState* = depstate_empty(dx_deps_dir(p));
@@ -944,6 +974,7 @@ fn dx_finish(cx: DxCx*) -> DepState* {
       // mettle pkg maps a registry package at its root, where publish put the import root
       dm.man->import_root = s_empty();
     }
+    dm.man = dx_with_requires(dm.man, dm.dir, name);
     dm.replaced = dx_replaced_kind(man_replace_find(p->man, name));
     dm.checksum = "sha256:" + sha;
     dm.registry = reg;
@@ -1053,9 +1084,35 @@ fn dx_ensure(p: Project*, install: bool) -> DepState* {
     sl_extend(cx->pick_vers, lock->vers);
     sl_extend(cx->pick_shas, lock->shas);
     free(lock);
+    dx_check_self(cx);
   }
   dx_links(cx);
   return dx_finish(cx);
+}
+
+// a registry package with the project's own name would shadow the project
+fn dx_check_self(cx: DxCx*) {
+  var p: Project* = cx->p;
+  if (!p->has_manifest || !sl_has(cx->pick_names, p->man->name)) {
+    return;
+  }
+  var name: string = p->man->name;
+  var by: string = s_empty();
+  var i: int64 = 0;
+  while (i < cx->pick_names->len && slen(by) == 0) {
+    var dir: string = dx_pick_dir(cx, sl_get(cx->pick_names, i));
+    if (slen(mp_req_version(mp_requires(dir), name)) > 0) {
+      by = sl_get(cx->pick_names, i) + " " + sl_get(cx->pick_vers, i);
+    }
+    i = i + 1;
+  }
+  if (slen(by) == 0) {
+    by = "mbuild.mettle";
+  }
+  dx_fail_hint(
+    "package " + name + " depends on a package named " + name + " (itself), through " + by,
+    "rename the project in mb_package, or drop the dependency that brings " + name + " in"
+  );
 }
 
 export fn deps_ensure(p: Project*) -> DepState* {

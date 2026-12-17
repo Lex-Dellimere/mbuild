@@ -52,7 +52,7 @@ export struct DepModule {
 export struct DepState {
   mods: DepModule*;
   n: int64;
-  include_dir: string;   // absolute ".mbuild/deps", passed to the compiler as -I
+  include_dir: string;   // absolute ".mbuild/deps", which links to every package
   includes: StrList*;    // the -I directories in the packages' own [build] flags, absolute
 }
 

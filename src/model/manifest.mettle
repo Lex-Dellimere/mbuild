@@ -3119,6 +3119,19 @@ export fn man_bin(m: Manifest*, i: int64) -> BinSpec* {
   return &m->bins[i];
 }
 
+// a registry dependency on key at version ("v1.2.0")
+export fn man_add_dep(m: Manifest*, key: string, version: string) {
+  var d: DepSpec;
+  d.key = key;
+  d.version = version;
+  d.path = s_empty();
+  d.line = 0;
+  d.registry = s_empty();
+  d.pathv = false;
+  d.pver = s_empty();
+  mnx_push_dep(m, d);
+}
+
 export fn man_dep(m: Manifest*, i: int64) -> DepSpec* {
   return &m->deps[i];
 }
