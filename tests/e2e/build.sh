@@ -919,9 +919,9 @@ check "--locked: a missing package fails" code_is 1
 check "--locked leaves mbuild.mettle" cmp -s mbuild.mettle "$F/app/mbuild.mettle"
 mb run
 check "the fixture app runs" has "vecmath! strutil v1.0.0 dot=50.0 len=5.0"
+check "the build adds a directly imported, already selected package" has "Adding strutil v1.0.0"
 mb tidy
-check "tidy adds a directly imported, already selected package" has "strutil v1.0.0"
-check "tidy writes it" grep -qF 'mb_dep("strutil", "v1.0.0");' mbuild.mettle
+check "mbuild.mettle has it" grep -qF 'mb_dep("strutil", "v1.0.0");' mbuild.mettle
 cp src/main.mettle "$S/main.keep"
 sed -i 's|strutil/strutil"|strutil/strutl"|' src/main.mettle
 mb build
