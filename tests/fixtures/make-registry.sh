@@ -1,27 +1,50 @@
 #!/bin/sh
-# make-registry.sh ROOT: a file registry at ROOT/registry (tar + sha256sum only), the
-# package sources in ROOT/src and the app project in ROOT/app.
+# make-registry.sh ROOT: a registry in the compiler's format at ROOT/registry, packed by
+# `mettle pkg pack`, the package sources in ROOT/src and the app project in ROOT/app.
 set -eu
+METTLE="${METTLE:-mettle}"
 ROOT=$(mkdir -p "$1" && cd "$1" && pwd); REG="$ROOT/registry"; SRC="$ROOT/src"
-rm -rf "$REG" "$SRC"; mkdir -p "$REG/index" "$REG/pkg" "$SRC"
-printf '[registry]\nformat = 1\nname = "fixtures"\n' > "$REG/registry.toml"
-# pkg NAME VERSION: package files are in $SRC/NAME-VERSION; its manifest.toml is the
-# frozen manifest the registry serves, not a user file, and stays out of the archive
-pkg() {
-  d="$SRC/$1-$2"; out="$REG/pkg/$1"; mkdir -p "$out"
-  ( cd "$d" && find . -type f ! -name manifest.toml | sed 's|^\./||' | LC_ALL=C sort > "$SRC/.list" && tar -czf "$out/$1-$2.tar.gz" -T "$SRC/.list" )
-  cp "$d/manifest.toml" "$out/$1-$2.toml"
-  a=$(sha256sum "$out/$1-$2.tar.gz" | cut -c1-64); m=$(sha256sum "$out/$1-$2.toml" | cut -c1-64)
-  [ -f "$REG/index/$1" ] || printf '# mbuild index %s\n' "$1" > "$REG/index/$1"
-  printf '%s sha256=%s manifest=%s\n' "$2" "$a" "$m" >> "$REG/index/$1"
-}
-mk() { # NAME VERSION [frozen manifest lines after [package] on stdin]
+rm -rf "$REG" "$SRC"; mkdir -p "$REG/v1/packages" "$REG/v1/archives" "$SRC"
+# mk NAME VERSION: mettle.package and LICENSE in $SRC/NAME-VERSION; $REQ holds NAME@VERSION
+# requirements, $DESC the description, $COMPILER the oldest compiler. lines for fn project()
+# of an mbuild.mettle come on stdin; with none the package has no mbuild.mettle.
+mk() {
   d="$SRC/$1-$2"; mkdir -p "$d"
-  { printf '[package]\nname = "%s"\nversion = "%s"\n' "$1" "$2"; cat; } > "$d/manifest.toml"
+  {
+    printf 'name = %s\nversion = %s\ndescription = %s\nlicense = MIT\n' "$1" "${2#v}" "${DESC:-$1 test package}"
+    [ -z "${COMPILER:-}" ] || printf 'compiler = %s\n' "$COMPILER"
+    for r in ${REQ:-}; do printf 'require = %s %s\n' "${r%@*}" "${r#*@}"; done
+  } > "$d/mettle.package"
+  echo MIT > "$d/LICENSE"
+  body=$(cat)
+  [ -z "$body" ] || printf 'import "mbuild/api";\n\nfn project() {\n  mb_package("%s", "%s");\n%s\n}\n' "$1" "$2" "$body" > "$d/mbuild.mettle"
+}
+# pkg NAME VERSION [yanked]: packs $SRC/NAME-VERSION and adds its release line
+pkg() {
+  d="$SRC/$1-$2"; v="${2#v}"
+  out=$("$METTLE" pkg pack "$d" -o "$REG/v1/archives/$1-$v.tar")
+  sha=$(printf '%s\n' "$out" | sed -n 's/^sha256 //p'); size=$(printf '%s\n' "$out" | sed -n 's/^size //p')
+  comp=$(sed -n 's/^compiler = //p' "$d/mettle.package"); [ -n "$comp" ] || comp=-
+  needs=$(sed -n 's/^require = \([^ ]*\) \(.*\)$/\1@\2/p' "$d/mettle.package" | LC_ALL=C sort | paste -sd, -)
+  [ -n "$needs" ] || needs=-
+  f="$REG/v1/packages/$1.txt"
+  [ -f "$f" ] || printf 'mettle-registry-1\nname\t%s\ndescription\t%s\n' "$1" "$(sed -n 's/^description = //p' "$d/mettle.package")" > "$f"
+  printf 'release\t%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$sha" "$size" "$comp" "${3:-live}" "$needs" >> "$f"
+}
+# index.txt: each package's newest live release
+index() {
+  {
+    echo mettle-registry-1
+    for f in $(ls "$REG/v1/packages" | LC_ALL=C sort); do
+      v=$(awk -F'\t' '$1 == "release" && $6 == "live" {print $2}' "$REG/v1/packages/$f" | sort -V | tail -1)
+      desc=$(awk -F'\t' '$1 == "description" {print $2}' "$REG/v1/packages/$f")
+      [ -z "$v" ] || printf 'package\t%s\t%s\t%s\n' "${f%.txt}" "$v" "$desc"
+    done
+  } > "$REG/v1/index.txt"
 }
 
-# --- strutil: v1.0.0, v1.1.0 (adds su_twice), v2.0.0-rc.1
-for v in v1.0.0 v1.1.0 v2.0.0-rc.1; do
+# --- strutil: v1.0.0, v1.1.0 (adds su_twice)
+for v in v1.0.0 v1.1.0; do
   mk strutil $v </dev/null
   cat > "$SRC/strutil-$v/strutil.mettle" <<EOF
 export fn su_shout(s: string) -> string {
@@ -45,12 +68,7 @@ EOF
 done
 
 # --- textfmt -> strutil v1.1.0
-mk textfmt v0.1.0 <<'EOF'
-description = "text formatting"
-
-[dependencies]
-strutil = "v1.1.0"
-EOF
+DESC="text formatting" REQ=strutil@1.1.0 mk textfmt v0.1.0 </dev/null
 cat > "$SRC/textfmt-v0.1.0/textfmt.mettle" <<'EOF'
 import "strutil/strutil";
 
@@ -64,18 +82,13 @@ pkg textfmt v0.1.0
 # --- vecmath (C + libm): v0.1.0 -> strutil v1.0.0, v0.2.0 and v0.3.0 -> v1.1.0
 for v in v0.1.0 v0.2.0 v0.3.0; do
   su=v1.1.0; [ $v = v0.1.0 ] && su=v1.0.0
-  mk vecmath $v <<EOF
-
-[dependencies]
-strutil = "$su"
-
-[c]
-sources = ["csrc"]
-include = ["csrc/include"]
-cflags = ["-O2"]
-
-[c.linux]
-libs = ["m"]
+  REQ=strutil@${su#v} mk vecmath $v <<'EOF'
+  mb_c_sources("csrc");
+  mb_c_include("csrc/include");
+  mb_c_flags("-O2");
+  mb_on("linux");
+  mb_c_libs("m");
+  mb_on("");
 EOF
   d="$SRC/vecmath-$v"; mkdir -p "$d/csrc/include"
   cat > "$d/csrc/include/vec.h" <<'EOF'
@@ -142,7 +155,7 @@ for v in v0.1.0 v0.1.1 v0.2.0; do pkg zero $v; done
 
 # --- requirers
 req() { # NAME VERSION DEP DEP-VERSION; source on stdin
-  printf '\n[dependencies]\n%s = "%s"\n' "$3" "$4" | mk "$1" "$2"
+  REQ="$3@${4#v}" mk "$1" "$2" </dev/null
   src "$1" "$2"
   pkg "$1" "$2"
 }
@@ -153,8 +166,8 @@ printf 'import "zero/zero";\nexport fn z1_val() -> int32 { return z_one(); }\n' 
 printf 'import "zero/zero";\nexport fn z2_val() -> int32 { return z_two(); }\n' | req z2 v1.0.0 zero v0.2.0
 
 # --- needs: a minimum Mettle release
-printf 'mettle = "v0.17.0"\n' | mk needs v0.9.0
-printf 'mettle = "v0.99.0"\n' | mk needs v1.0.0
+echo '  mb_meta("mettle", "v0.17.0");' | COMPILER=0.17.0 mk needs v0.9.0
+echo '  mb_meta("mettle", "v0.99.0");' | COMPILER=0.99.0 mk needs v1.0.0
 for v in v0.9.0 v1.0.0; do
   printf 'export fn needs_val() -> int32 { return 9; }\n' | src needs $v
   pkg needs $v
@@ -162,7 +175,7 @@ done
 
 # --- same C symbol in two packages; same exported Mettle name in two
 for n in 1 2; do
-  printf '\n[c]\nsources = ["dup.c"]\n' | mk cdup$n v1.0.0
+  echo '  mb_c_sources("dup.c");' | mk cdup$n v1.0.0
   printf 'int dup_value(void) { return %s; }\nint cdup%s_only(void) { return dup_value(); }\n' $n $n > "$SRC/cdup$n-v1.0.0/dup.c"
   printf 'export extern fn cdup%s_only() -> int32 = "cdup%s_only";\n' $n $n | src cdup$n v1.0.0
   pkg cdup$n v1.0.0
@@ -175,32 +188,15 @@ done
 for v in v1.0.0 v1.0.1; do
   mk yanky $v </dev/null
   printf 'export fn yk_version() -> string {\n  return "yanky %s";\n}\n' $v > "$SRC/yanky-$v/yanky.mettle"
-  pkg yanky $v
 done
-sed -i 's/^\(v1\.0\.1 .*\)$/\1 yanked/' "$REG/index/yanky"
+pkg yanky v1.0.0
+pkg yanky v1.0.1 yanked
 
-# --- broken archives: evil (a symlink member), dotdot (a ../x member), badsum
-# bad NAME: archive already in $REG/pkg/NAME/NAME-v1.0.0.tar.gz, indexed as is.
-bad() {
-  out="$REG/pkg/$1"
-  printf '[package]\nname = "%s"\nversion = "v1.0.0"\n' "$1" > "$out/$1-v1.0.0.toml"
-  a=$(sha256sum "$out/$1-v1.0.0.tar.gz" | cut -c1-64); m=$(sha256sum "$out/$1-v1.0.0.toml" | cut -c1-64)
-  printf '# mbuild index %s\nv1.0.0 sha256=%s manifest=%s\n' "$1" "$a" "$m" > "$REG/index/$1"
-}
-d="$SRC/evil"; mkdir -p "$d" "$REG/pkg/evil"
-printf 'export fn ev() -> int32 {\n  return 1;\n}\n' > "$d/evil.mettle"
-ln -s /etc/passwd "$d/passwd"
-( cd "$d" && tar -czf "$REG/pkg/evil/evil-v1.0.0.tar.gz" evil.mettle passwd )
-bad evil
-d="$SRC/dotdot/pkg"; mkdir -p "$d" "$REG/pkg/dotdot"
-printf 'export fn dd() -> int32 {\n  return 1;\n}\n' > "$d/dotdot.mettle"
-printf 'outside\n' > "$SRC/dotdot/x"
-( cd "$d" && tar -czPf "$REG/pkg/dotdot/dotdot-v1.0.0.tar.gz" dotdot.mettle ../x )
-bad dotdot
+# --- badsum: its release line names another sha256
 mk badsum v1.0.0 </dev/null
 printf 'export fn bs() -> int32 {\n  return 1;\n}\n' > "$SRC/badsum-v1.0.0/badsum.mettle"
 pkg badsum v1.0.0
-sed -i 's/sha256=[0-9a-f]*/sha256=9f8e7d6c5b4a39210f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a6978/' "$REG/index/badsum"
+sed -i 's/^\(release\t1\.0\.0\t\)[0-9a-f]*/\19f8e7d6c5b4a39210f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a6978/' "$REG/v1/packages/badsum.txt"
 
 # --- webfw: init.rules (options db, port), two templates, AGENT.rules; sqlite
 mk sqlite v1.2.0 </dev/null
@@ -248,13 +244,7 @@ printf '# webfw\n\n## What it is for\nsmall web apps.\n' > "$d/AGENT.rules"
 pkg webfw v1.0.0
 
 # --- comps: a library declaring a static component kv (mem, file)
-mk comps v1.0.0 <<'EOF'
-
-[component.kv]
-dir = "src/kv"
-mode = "static"
-impls = ["mem", "file"]
-EOF
+echo '  mb_component("kv", "src/kv", "static", "mem, file");' | mk comps v1.0.0
 mkdir -p "$SRC/comps-v1.0.0/src/kv"
 for i in mem file; do
   printf 'export fn kv_get(k: string) -> string {\n  return "%s:" + k;\n}\n' $i > "$SRC/comps-v1.0.0/src/kv/$i.mettle"
@@ -277,3 +267,4 @@ fn main() -> int32 {
   return 0;
 }
 EOF
+index
