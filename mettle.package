@@ -1,0 +1,4 @@
+# mbuild writes this file from mbuild.mettle
+name = mbuild
+version = 0.2.1
+require = alph 0.2.0
