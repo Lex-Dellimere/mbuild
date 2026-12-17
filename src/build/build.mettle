@@ -8872,6 +8872,29 @@ fn bx_pub_place(m: Manifest*, rel: string) -> string {
   return rel;
 }
 
+// the staged mbuild.mettle: the import root's files sit at the package root,
+// so mb_import_root goes and paths under it lose the prefix
+fn bx_pub_manifest_text(m: Manifest*, text: string) -> string {
+  var root: string = m->import_root;
+  if (slen(root) == 0) {
+    return text;
+  }
+  var lines: StrList* = s_lines(text);
+  var kept: StrList* = sl_new();
+  var i: int64 = 0;
+  while (i < lines->len) {
+    var l: string = sl_get(lines, i);
+    if (!s_starts(s_trim(l), "mb_import_root(")) {
+      sl_push(kept, s_replace(l, "\"" + root + "/", "\""));
+    }
+    i = i + 1;
+  }
+  free(lines);
+  var out: string = sl_join(kept, "\n") + "\n";
+  free(kept);
+  return out;
+}
+
 fn bx_pub_has_registry_deps(m: Manifest*) -> bool {
   var i: int64 = 0;
   while (i < m->ndeps) {
@@ -9326,6 +9349,11 @@ export fn build_cmd_publish(p: Project*) -> int32 {
     if (s_eq(rel, "AGENT.rules")) {
       var rd: FsRead = fs_read(src);
       if (!rd.ok || !fs_write(dst, agt_strip_block(rd.data))) {
+        fail("cannot stage " + rel);
+      }
+    } else if (s_eq(rel, "mbuild.mettle")) {
+      var mr: FsRead = fs_read(src);
+      if (!mr.ok || !fs_write(dst, bx_pub_manifest_text(m, mr.data))) {
         fail("cannot stage " + rel);
       }
     } else if (!fs_copy(src, dst)) {

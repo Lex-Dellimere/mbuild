@@ -298,9 +298,15 @@ export fn info_cmd(p: Project*) -> int32 {
     v = mp_bare(want);
   } else if (mp_spec_parts(want) > 0 || s_eq(want, "latest")) {
     v = mp_newest(info, want);
+    if (slen(v) == 0) {
+      v = mp_newest_of(info, want, true);
+    }
   }
   if (slen(v) == 0) {
-    fail("the registry has no version of " + name + " that " + want + " names (it has " + sl_join(info->vers, ", ") + ")");
+    fail(
+      "the registry has no version of " + name + " that " + want + " names (it has "
+        + sl_join(info->vers, ", ") + ")"
+    );
   }
   var err: string = s_empty();
   var dir: string = mp_fetch(p, fs_mbuild_home() + "/info", name, v, &err);

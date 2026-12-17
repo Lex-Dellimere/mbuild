@@ -324,12 +324,17 @@ export fn mp_spec_accepts(spec: string, version: string) -> bool {
 
 // the newest live version spec accepts, "" when none
 export fn mp_newest(info: MpInfo*, spec: string) -> string {
+  return mp_newest_of(info, spec, false);
+}
+
+// the newest version spec accepts, yanked ones too when with_yanked
+export fn mp_newest_of(info: MpInfo*, spec: string, with_yanked: bool) -> string {
   var best: string = s_empty();
   var i: int64 = 0;
   while (i < info->vers->len) {
     var v: string = sl_get(info->vers, i);
     i = i + 1;
-    if (sl_has(info->yanked, v) || !mp_spec_accepts(spec, v)) {
+    if ((!with_yanked && sl_has(info->yanked, v)) || !mp_spec_accepts(spec, v)) {
       continue;
     }
     if (slen(best) == 0 || sv_cmp(v, best) > 0) {
