@@ -1,65 +1,100 @@
 #!/bin/sh
-# make-mettle-registry.sh ROOT: a registry in the Mettle project's format at
-# ROOT/mreg: v1/index.json and plain tar archives in v1/archives (tar + sha256sum only).
-# textkit 1.0.0 and 1.1.0 (some functions have doc comments, a README), greet 1.0.0 (requires
-# textkit 1.0.0, no README),
-# badsha 1.0.0 (its index hash is wrong), evil 1.0.0 (holds a symlink), old 1.0.0 (yanked).
+# make-mettle-registry.sh ROOT: a registry in the compiler's format at ROOT/mreg, packed by
+# `mettle pkg pack`, the package sources in ROOT/msrc.
+# textkit 1.0.0 and 1.1.0 (doc comments on some functions, a README), greet 1.0.0 (requires
+# textkit 1.0.0, no README), badsha 1.0.0 (its release line names another sha256),
+# old 1.0.0 (yanked).
 set -eu
+METTLE="${METTLE:-mettle}"
 ROOT=$(mkdir -p "$1" && cd "$1" && pwd); REG="$ROOT/mreg"; SRC="$ROOT/msrc"
-rm -rf "$REG" "$SRC"; mkdir -p "$REG/v1/archives" "$SRC"
-# pkg NAME VERSION [REQUIRES-JSON [YANKED [SHA]]]: archives $SRC/NAME-VERSION, adds its
-# version entry to $SRC/NAME.versions
-pkg() {
-  d="$SRC/$1-$2"; a="archives/$1-$2.tar"; req=${3:-}; [ -n "$req" ] || req='{}'
-  ( cd "$d" && find . ! -type d | sed 's|^\./||' | LC_ALL=C sort > "$SRC/.list" && tar --format=ustar -cf "$REG/v1/$a" -T "$SRC/.list" )
-  sha=${5:-$(sha256sum "$REG/v1/$a" | cut -c1-64)}
-  [ -f "$SRC/$1.versions" ] && printf ', ' >> "$SRC/$1.versions"
-  printf '{"version": "%s", "sha256": "%s", "size": %s, "published": "2026-11-04", "yanked": %s, "compiler": null, "requires": %s, "archive": "%s"}' \
-    "$2" "$sha" "$(wc -c <"$REG/v1/$a")" "${4:-false}" "$req" "$a" >> "$SRC/$1.versions"
-  echo "$1 $2" >> "$SRC/.latest"
-}
-# mk NAME VERSION [REQUIRE-LINES]: mettle.package and README in $SRC/NAME-VERSION
+rm -rf "$REG" "$SRC"; mkdir -p "$REG/v1/packages" "$REG/v1/archives" "$SRC"
+# mk NAME VERSION [REQUIRE-LINES]: mettle.package, LICENSE and README in $SRC/NAME-VERSION
 mk() {
   d="$SRC/$1-$2"; mkdir -p "$d"
-  printf 'name = %s\nversion = %s\ndescription = %s test package\nlicense = MIT\nsource = https://example.com/%s\n%s' "$1" "$2" "$1" "$1" "${3:-}" > "$d/mettle.package"
+  printf 'name = %s\nversion = %s\n' "$1" "$2" > "$d/mettle.package"
+  printf 'description = %s test package\nlicense = MIT\n' "$1" >> "$d/mettle.package"
+  printf 'source = https://example.com/%s\n%s' "$1" "${3:-}" >> "$d/mettle.package"
+  echo MIT > "$d/LICENSE"
   printf '# %s\n' "$1" > "$d/README.md"
+}
+# pkg NAME VERSION [yanked]: packs $SRC/NAME-VERSION and adds its release line
+pkg() {
+  d="$SRC/$1-$2"
+  out=$("$METTLE" pkg pack "$d" -o "$REG/v1/archives/$1-$2.tar")
+  sha=$(printf '%s\n' "$out" | sed -n 's/^sha256 //p')
+  size=$(printf '%s\n' "$out" | sed -n 's/^size //p')
+  needs=$(sed -n 's/^require = \([^ ]*\) \(.*\)$/\1@\2/p' "$d/mettle.package" | paste -sd, -)
+  [ -n "$needs" ] || needs=-
+  f="$REG/v1/packages/$1.txt"
+  [ -f "$f" ] ||
+    printf 'mettle-registry-1\nname\t%s\ndescription\t%s test package\n' "$1" "$1" > "$f"
+  printf 'release\t%s\t%s\t%s\t-\t%s\t%s\n' "$2" "$sha" "$size" "${3:-live}" "$needs" >> "$f"
 }
 
 for v in 1.0.0 1.1.0; do
   mk textkit $v
-  printf '// Appends a bang to s.\n// Keeps the case.\nexport fn tk_shout(s: string) -> string {\n  return s + "!";\n}\n\n/// The version of this textkit.\nexport fn tk_version() -> string {\n  return "textkit %s";\n}\n' $v > "$SRC/textkit-$v/textkit.mettle"
-  printf '// A comment a blank line away is no doc.\n\nexport fn tk_twice(s: string) -> string {\n  return s + s;\n}\n' > "$SRC/textkit-$v/extra.mettle"
+  cat > "$SRC/textkit-$v/textkit.mettle" <<EOF
+// Appends a bang to s.
+// Keeps the case.
+export fn tk_shout(s: string) -> string {
+  return s + "!";
+}
+
+/// The version of this textkit.
+export fn tk_version() -> string {
+  return "textkit $v";
+}
+EOF
+  cat > "$SRC/textkit-$v/extra.mettle" <<'EOF'
+// A comment a blank line away is no doc.
+
+export fn tk_twice(s: string) -> string {
+  return s + s;
+}
+EOF
 done
-printf '# textkit\n\nSmall text helpers: shout, twice.\nNo allocation.\n\n## Use\n\nimport "textkit/textkit";\n' > "$SRC/textkit-1.1.0/README.md"
+cat > "$SRC/textkit-1.1.0/README.md" <<'EOF'
+# textkit
+
+Small text helpers: shout, twice.
+No allocation.
+
+## Use
+
+import "textkit/textkit";
+EOF
 pkg textkit 1.0.0
 pkg textkit 1.1.0
 
 mk greet 1.0.0 'require = textkit 1.0.0
 '
 rm "$SRC/greet-1.0.0/README.md"
-printf 'import "textkit/textkit";\n\nexport fn gr_hello(name: string) -> string {\n  var s: string = "hello " + name;\n  return tk_shout(s);\n}\n' > "$SRC/greet-1.0.0/greet.mettle"
-pkg greet 1.0.0 '{"textkit": "1.0.0"}'
+cat > "$SRC/greet-1.0.0/greet.mettle" <<'EOF'
+import "textkit/textkit";
+
+export fn gr_hello(name: string) -> string {
+  var s: string = "hello " + name;
+  return tk_shout(s);
+}
+EOF
+pkg greet 1.0.0
 
 mk badsha 1.0.0
 printf 'export fn bs_x() -> int32 {\n  return 1;\n}\n' > "$SRC/badsha-1.0.0/badsha.mettle"
-pkg badsha 1.0.0 '{}' false 0000000000000000000000000000000000000000000000000000000000000000
-
-mk evil 1.0.0
-printf 'export fn ev_x() -> int32 {\n  return 1;\n}\n' > "$SRC/evil-1.0.0/evil.mettle"
-ln -s /etc/passwd "$SRC/evil-1.0.0/passwd"
-pkg evil 1.0.0
+pkg badsha 1.0.0
+zero=0000000000000000000000000000000000000000000000000000000000000000
+sed -i "s/^\(release\t1\.0\.0\t\)[0-9a-f]*/\1$zero/" "$REG/v1/packages/badsha.txt"
 
 mk old 1.0.0
 printf 'export fn old_x() -> int32 {\n  return 1;\n}\n' > "$SRC/old-1.0.0/old.mettle"
-pkg old 1.0.0 '{}' true
+pkg old 1.0.0 yanked
 
 {
-  printf '{\n  "format": 1,\n  "packages": ['
-  sep=""
-  for n in $(cut -d' ' -f1 "$SRC/.latest" | uniq); do
-    printf '%s\n    {"name": "%s", "latest": "%s", "description": "the \\"%s\\" package \\u00e9\\ud83d\\ude00",\n     "license": "MIT", "source": "https://example.com/%s", "versions": [%s]}' \
-      "$sep" "$n" "$(grep "^$n " "$SRC/.latest" | tail -1 | cut -d' ' -f2)" "$n" "$n" "$(cat "$SRC/$n.versions")"
-    sep=","
+  echo mettle-registry-1
+  for n in badsha greet old textkit; do
+    f="$REG/v1/packages/$n.txt"
+    v=$(awk -F'\t' '$1 == "release" && $6 == "live" {print $2}' "$f" | sort -V | tail -1)
+    [ -n "$v" ] || v=$(awk -F'\t' '$1 == "release" {print $2}' "$f" | sort -V | tail -1)
+    printf 'package\t%s\t%s\t%s test package\n' "$n" "$v" "$n"
   done
-  printf '\n  ]\n}\n'
-} > "$REG/v1/index.json"
+} > "$REG/v1/index.txt"
